@@ -48,7 +48,12 @@ pub struct SeshaoSshServer {
 impl SshServer for SeshaoSshServer {
     type Handler = SeshaoSshHandler;
 
-    fn new_client(&mut self, _peer_addr: Option<SocketAddr>) -> Self::Handler {
+    fn new_client(&mut self, peer_addr: Option<SocketAddr>) -> Self::Handler {
+        if let Some(peer) = peer_addr {
+            println!("proto=ssh ip={} connect", peer.ip().to_canonical());
+        } else {
+            println!("proto=ssh ip=unknown connect");
+        }
         SeshaoSshHandler {
             cfg: Arc::clone(&self.cfg),
             site: self.site.clone(),

@@ -608,7 +608,8 @@ async fn run_http(
     let base_url = format_base_url(&cfg, "http", addr, 80);
     println!("http    listening on http://{addr}");
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
+        let peer_ip = peer.ip().to_canonical();
         let (Ok(gp), Ok(pp)) = (
             Arc::clone(&global_sem).try_acquire_owned(),
             Arc::clone(&proto_sem).try_acquire_owned(),
@@ -622,7 +623,7 @@ async fn run_http(
         let bu = base_url.clone();
         tokio::spawn(async move {
             let _permits = (gp, pp);
-            let _ = handle_http_stream(stream, c, sh, "http", &h, port, &bu).await;
+            let _ = handle_http_stream(stream, c, sh, "http", &h, port, &bu, peer_ip).await;
         });
     }
 }
@@ -644,7 +645,8 @@ async fn run_https(
     let base_url = format_base_url(&cfg, "https", addr, 443);
     println!("https   listening on https://{addr}");
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
+        let peer_ip = peer.ip().to_canonical();
         let Some(acc) = current_tls(&tls_handle) else {
             drop(stream);
             continue;
@@ -665,10 +667,26 @@ async fn run_https(
             if let Ok(Ok(tls)) =
                 tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(stream)).await
             {
-                let _ = handle_http_stream(tls, c, sh, "https", &h, port, &bu).await;
+                let _ = handle_http_stream(tls, c, sh, "https", &h, port, &bu, peer_ip).await;
             }
         });
     }
+}
+
+fn sanitize_log(s: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_len));
+    for ch in s.chars() {
+        if out.len() >= max_len {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() || ch == '"' {
+            out.push('?');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
@@ -679,6 +697,7 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     host: &str,
     port: u16,
     base_url: &str,
+    peer_ip: std::net::IpAddr,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut buf = BufReader::new(reader);
@@ -697,6 +716,7 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     let mut total_header_bytes = 0usize;
     let mut header_count = 0usize;
     let mut req_host: Option<String> = None;
+    let mut logged_headers = String::new();
     loop {
         match read_line_limited(&mut buf, MAX_HTTP_HEADER_BYTES).await {
             Ok(Some(h)) => {
@@ -709,10 +729,26 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     let body = render::html::render_error(431, "Request Header Fields Too Large");
                     return write_http(&mut writer, 431, "Request Header Fields Too Large", "text/html; charset=utf-8", body.as_bytes(), false).await;
                 }
-                if req_host.is_none() {
-                    if let Some((k, v)) = h.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("host") {
-                            req_host = Some(v.trim().to_ascii_lowercase());
+                if let Some((k, v)) = h.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if req_host.is_none() && key.eq_ignore_ascii_case("host") {
+                        req_host = Some(val.to_ascii_lowercase());
+                    }
+                    if logged_headers.len() < 1024 {
+                        if !logged_headers.is_empty() {
+                            logged_headers.push_str("; ");
+                        }
+                        if key.eq_ignore_ascii_case("authorization")
+                            || key.eq_ignore_ascii_case("cookie")
+                        {
+                            logged_headers.push_str(&format!("{}: [redacted]", sanitize_log(key, 64)));
+                        } else {
+                            logged_headers.push_str(&format!(
+                                "{}: {}",
+                                sanitize_log(key, 64),
+                                sanitize_log(val, 256)
+                            ));
                         }
                     }
                 }
@@ -720,6 +756,11 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             _ => return Ok(()),
         }
     }
+
+    println!(
+        "proto={scheme} ip={peer_ip} req=\"{}\" headers=\"{logged_headers}\"",
+        sanitize_log(request_line.trim(), 256)
+    );
 
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
@@ -870,7 +911,8 @@ async fn run_gopher(
     let base_url = format_base_url(&cfg, "gopher", addr, 70);
     println!("gopher  listening on gopher://{addr}");
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
+        println!("proto=gopher ip={} connect", peer.ip().to_canonical());
         let (Ok(gp), Ok(pp)) = (
             Arc::clone(&global_sem).try_acquire_owned(),
             Arc::clone(&proto_sem).try_acquire_owned(),
@@ -958,7 +1000,8 @@ async fn run_finger(
     let base_url = format_base_url(&cfg, "finger", addr, 79);
     println!("finger  listening on finger://{addr}");
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
+        println!("proto=finger ip={} connect", peer.ip().to_canonical());
         let (Ok(gp), Ok(pp)) = (
             Arc::clone(&global_sem).try_acquire_owned(),
             Arc::clone(&proto_sem).try_acquire_owned(),
@@ -1062,7 +1105,8 @@ async fn run_spartan(
     let base_url = format_base_url(&cfg, "spartan", addr, 300);
     println!("spartan listening on spartan://{addr}");
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
+        println!("proto=spartan ip={} connect", peer.ip().to_canonical());
         let (Ok(gp), Ok(pp)) = (
             Arc::clone(&global_sem).try_acquire_owned(),
             Arc::clone(&proto_sem).try_acquire_owned(),
@@ -1155,7 +1199,8 @@ async fn run_gemini(
     let base_url = format_base_url(&cfg, "gemini", addr, 1965);
     println!("gemini  listening on gemini://{addr}");
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
+        println!("proto=gemini ip={} connect", peer.ip().to_canonical());
         let Some(acc) = current_tls(&tls_handle) else {
             drop(stream);
             continue;
@@ -1249,7 +1294,8 @@ async fn run_ansi(
     let base_url = format_base_url(&cfg, "ansi", addr, 23);
     println!("ansi    listening on tcp://{addr} (RFC 854 IAC enabled)");
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
+        println!("proto=ansi ip={} connect", peer.ip().to_canonical());
         let (Ok(gp), Ok(pp)) = (
             Arc::clone(&global_sem).try_acquire_owned(),
             Arc::clone(&proto_sem).try_acquire_owned(),
