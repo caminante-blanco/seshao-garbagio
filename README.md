@@ -25,8 +25,8 @@ The compiled grammar (`libtree-sitter-seshao.so`), queries, Emacs major mode, an
 Add to your Emacs config (and put `target/debug/seshao-lsp` or `target/release/seshao-lsp` on `PATH`, or customize `seshao-lsp-command`):
 
 ```elisp
-(add-to-list 'load-path "/home/caminante/code/git_repos/seshao-garbagio/emacs")
-(add-to-list 'treesit-extra-load-path "/home/caminante/code/git_repos/seshao-garbagio/tree-sitter-seshao")
+(add-to-list 'load-path "/path/to/seshao-garbagio/emacs")
+(add-to-list 'treesit-extra-load-path "/path/to/seshao-garbagio/tree-sitter-seshao")
 (require 'seshao-ts-mode)
 ;; Optional: start LSP automatically with Eglot
 (add-hook 'seshao-ts-mode-hook #'eglot-ensure)
