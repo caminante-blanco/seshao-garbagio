@@ -734,17 +734,15 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     let is_head = method == "HEAD";
     let req_path = parts[1];
 
-    // Native 301 redirect: www.<host> -> <host> (no reverse proxy needed).
+    // Native 301 redirect: www.<configured-host> -> <configured-host> (no open redirect).
     if let Some(h) = req_host.as_deref() {
         let bare = h.split(':').next().unwrap_or(h);
         if let Some(target_host) = bare.strip_prefix("www.") {
             if !target_host.is_empty()
                 && req_path.starts_with('/')
-                && target_host
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+                && target_host.eq_ignore_ascii_case(host)
             {
-                let loc = format!("{scheme}://{target_host}{req_path}");
+                let loc = format!("{scheme}://{host}{req_path}");
                 let resp = format!(
                     "HTTP/1.1 301 Moved Permanently\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
