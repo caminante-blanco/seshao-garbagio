@@ -13,12 +13,15 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_CHANNELS_PER_CLIENT: usize = 4;
 const MAX_INPUT_BUF_LEN: usize = 256;
+const MAX_CMDS_PER_CHUNK: usize = 8;
 
 struct AnsiSessionState {
     current: String,
     history: Vec<String>,
     links: Vec<(usize, String, bool)>,
     input_buf: String,
+    last_was_cr: bool,
+    in_esc: bool,
     _global_permit: OwnedSemaphorePermit,
     _ssh_permit: OwnedSemaphorePermit,
 }
@@ -30,6 +33,8 @@ impl AnsiSessionState {
             history: Vec::new(),
             links: Vec::new(),
             input_buf: String::new(),
+            last_was_cr: false,
+            in_esc: false,
             _global_permit: global_permit,
             _ssh_permit: ssh_permit,
         }
@@ -119,6 +124,8 @@ impl SeshaoSshHandler {
                 seshao_garbagio::render::ansi::reset_osc_colors()
             );
             session.data(channel, bye.into_bytes())?;
+            let _ = session.eof(channel);
+            let _ = session.exit_status_request(channel, 0);
             session.close(channel)?;
             self.sessions.remove(&channel);
             return Ok(());
@@ -137,22 +144,26 @@ impl SeshaoSshHandler {
             {
                 // re-render
             } else if cmd.starts_with('/') {
-                let prev = std::mem::replace(&mut state.current, cmd.to_string());
-                if state.history.len() > 64 {
-                    state.history.remove(0);
+                if cmd != state.current {
+                    let prev = std::mem::replace(&mut state.current, cmd.to_string());
+                    if state.history.len() >= 64 {
+                        state.history.remove(0);
+                    }
+                    state.history.push(prev);
                 }
-                state.history.push(prev);
             } else if let Ok(idx) = cmd.parse::<usize>() {
                 if let Some((_, target, is_internal)) =
                     state.links.iter().find(|(num, _, _)| *num == idx)
                 {
                     if *is_internal {
                         let target = target.clone();
-                        let prev = std::mem::replace(&mut state.current, target);
-                        if state.history.len() > 64 {
-                            state.history.remove(0);
+                        if target != state.current {
+                            let prev = std::mem::replace(&mut state.current, target);
+                            if state.history.len() >= 64 {
+                                state.history.remove(0);
+                            }
+                            state.history.push(prev);
                         }
-                        state.history.push(prev);
                     } else {
                         status = Some(format!("External link (not fetched): {target}"));
                     }
@@ -260,6 +271,15 @@ impl Handler for SeshaoSshHandler {
         Ok(())
     }
 
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.sessions.remove(&channel);
+        Ok(())
+    }
+
     async fn exec_request(
         &mut self,
         channel: ChannelId,
@@ -273,6 +293,7 @@ impl Handler for SeshaoSshHandler {
             crate::sanitize_log(&cmd, 512)
         );
         session.channel_failure(channel)?;
+        self.sessions.remove(&channel);
         Ok(())
     }
 
@@ -288,6 +309,7 @@ impl Handler for SeshaoSshHandler {
             crate::sanitize_log(name, 128)
         );
         session.channel_failure(channel)?;
+        self.sessions.remove(&channel);
         Ok(())
     }
 
@@ -297,30 +319,64 @@ impl Handler for SeshaoSshHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let mut ready_cmds = Vec::new();
+        let mut ready_cmds: Vec<String> = Vec::new();
         let mut echo = Vec::new();
 
         if let Some(state) = self.sessions.get_mut(&channel) {
             for &b in data {
+                if state.in_esc {
+                    if (0x40..=0x7e).contains(&b) {
+                        state.in_esc = false;
+                    }
+                    continue;
+                }
                 match b {
-                    b'\r' | b'\n' => {
-                        echo.extend_from_slice(b"\r\n");
+                    0x1b => {
+                        state.last_was_cr = false;
+                        state.in_esc = true;
+                    }
+                    b'\r' => {
+                        state.last_was_cr = true;
                         let cmd = std::mem::take(&mut state.input_buf);
-                        ready_cmds.push(cmd);
+                        if ready_cmds.len() < MAX_CMDS_PER_CHUNK
+                            && !(cmd.is_empty() && ready_cmds.last().is_some_and(String::is_empty))
+                        {
+                            echo.extend_from_slice(b"\r\n");
+                            ready_cmds.push(cmd);
+                        }
+                    }
+                    b'\n' => {
+                        if std::mem::take(&mut state.last_was_cr) {
+                            continue;
+                        }
+                        let cmd = std::mem::take(&mut state.input_buf);
+                        if ready_cmds.len() < MAX_CMDS_PER_CHUNK
+                            && !(cmd.is_empty() && ready_cmds.last().is_some_and(String::is_empty))
+                        {
+                            echo.extend_from_slice(b"\r\n");
+                            ready_cmds.push(cmd);
+                        }
                     }
                     0x03 => {
-                        ready_cmds.push("q".to_string());
+                        state.last_was_cr = false;
+                        if ready_cmds.len() < MAX_CMDS_PER_CHUNK {
+                            ready_cmds.push("q".to_string());
+                        }
                     }
                     0x7f | 0x08 => {
+                        state.last_was_cr = false;
                         if state.input_buf.pop().is_some() {
                             echo.extend_from_slice(b"\x08 \x08");
                         }
                     }
                     0x20..=0x7e if state.input_buf.len() < MAX_INPUT_BUF_LEN => {
+                        state.last_was_cr = false;
                         state.input_buf.push(b as char);
                         echo.push(b);
                     }
-                    _ => {}
+                    _ => {
+                        state.last_was_cr = false;
+                    }
                 }
             }
         }
@@ -329,6 +385,9 @@ impl Handler for SeshaoSshHandler {
             session.data(channel, echo)?;
         }
         for cmd in ready_cmds {
+            if !self.sessions.contains_key(&channel) {
+                break;
+            }
             println!(
                 "proto=ssh ip={} event=input cmd=\"{}\"",
                 self.peer_ip,
@@ -361,7 +420,6 @@ pub async fn run_ssh(
 
     let mut ssh_cfg = SshConfig::default();
     ssh_cfg.inactivity_timeout = Some(std::time::Duration::from_secs(600));
-    ssh_cfg.auth_rejection_time = std::time::Duration::from_secs(1);
     ssh_cfg.keys.push(key);
     let ssh_cfg = Arc::new(ssh_cfg);
 
