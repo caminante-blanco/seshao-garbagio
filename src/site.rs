@@ -3,7 +3,7 @@ use crate::config::Config;
 use crate::eval::{eval_document_with, load_upstream_env};
 use crate::parser::parse_document;
 use crate::render::{self, mime_type_for};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,7 +67,11 @@ pub struct Site {
 /// Compute a cheap fingerprint of every indexable file under `content_root` without reading file contents.
 pub fn compute_fingerprint(content_root: &Path) -> SiteFingerprint {
     let mut items = Vec::new();
-    collect_fingerprint(content_root, content_root, &mut items);
+    let mut visited = HashSet::new();
+    if let Ok(canon_root) = content_root.canonicalize() {
+        visited.insert(canon_root);
+    }
+    collect_fingerprint(content_root, content_root, &mut visited, &mut items);
     items.sort();
     SiteFingerprint(items)
 }
@@ -75,6 +79,7 @@ pub fn compute_fingerprint(content_root: &Path) -> SiteFingerprint {
 fn collect_fingerprint(
     content_root: &Path,
     dir: &Path,
+    visited: &mut HashSet<PathBuf>,
     out: &mut Vec<(String, u64, Option<SystemTime>)>,
 ) {
     let Ok(rd) = fs::read_dir(dir) else {
@@ -97,7 +102,9 @@ fn collect_fingerprint(
             continue;
         };
         if meta.is_dir() {
-            collect_fingerprint(content_root, &canon, out);
+            if visited.insert(canon.clone()) {
+                collect_fingerprint(content_root, &canon, visited, out);
+            }
         } else if meta.is_file()
             && let Ok(rel) = path.strip_prefix(content_root)
         {
@@ -119,10 +126,16 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
     let mut dir_posts: BTreeMap<String, Vec<(String, String, Arc<Document>)>> = BTreeMap::new();
     let mut dir_subdirs: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
 
+    let mut visited = HashSet::new();
+    if let Ok(canon_root) = root.canonicalize() {
+        visited.insert(canon_root);
+    }
+
     walk_dir(
         cfg,
         root,
         root,
+        &mut visited,
         &mut docs,
         &mut static_files,
         &mut dirs,
@@ -174,7 +187,7 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
             }
         }
 
-        if posts.is_empty() && out.lines().count() <= 2 {
+        if posts.is_empty() && subdirs.is_empty() {
             out.push_str("No .seshao posts at this level.\r\n");
         }
 
@@ -195,6 +208,7 @@ fn walk_dir(
     cfg: &Config,
     content_root: &Path,
     dir: &Path,
+    visited: &mut HashSet<PathBuf>,
     docs: &mut HashMap<String, CachedDoc>,
     static_files: &mut HashMap<String, StaticEntry>,
     dirs: &mut HashMap<String, Vec<(String, String, bool)>>,
@@ -241,6 +255,9 @@ fn walk_dir(
             if is_dotfile {
                 continue;
             }
+            if !visited.insert(canon.clone()) {
+                continue;
+            }
             listing.push((name.clone(), url_path.clone(), true));
             dir_subdirs
                 .entry(dir_key.clone())
@@ -250,6 +267,7 @@ fn walk_dir(
                 cfg,
                 content_root,
                 &canon,
+                visited,
                 docs,
                 static_files,
                 dirs,
@@ -403,6 +421,7 @@ mod tests {
             gemini_cert: None,
             gemini_key: None,
             ssh_host_key: None,
+            acme_webroot: None,
             site_title: "Test".to_string(),
             public_host: None,
             seshao_prefix: "/s".to_string(),

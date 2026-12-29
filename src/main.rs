@@ -413,11 +413,22 @@ async fn write_all_timed<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) ->
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "flush timed out"))?
 }
 
-async fn stream_file_timed<W: AsyncWrite + Unpin>(
+async fn accept_conn(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(pair) => return pair,
+            Err(_) => {
+                // Brief sleep avoids busy-spinning on EMFILE / ENFILE.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+async fn stream_open_file_timed<W: AsyncWrite + Unpin>(
     writer: &mut W,
-    path: &Path,
+    mut file: tokio::fs::File,
 ) -> std::io::Result<()> {
-    let mut file = tokio::fs::File::open(path).await?;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf).await?;
@@ -431,6 +442,14 @@ async fn stream_file_timed<W: AsyncWrite + Unpin>(
     tokio::time::timeout(WRITE_TIMEOUT, writer.flush())
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "flush timed out"))?
+}
+
+async fn stream_file_timed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    path: &Path,
+) -> std::io::Result<()> {
+    let file = tokio::fs::File::open(path).await?;
+    stream_open_file_timed(writer, file).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -608,7 +627,7 @@ async fn run_http(
     let base_url = format_base_url(&cfg, "http", addr, 80);
     println!("http    listening on http://{addr}");
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = accept_conn(&listener).await;
         let peer_ip = peer.ip().to_canonical();
         let (Ok(gp), Ok(pp)) = (
             Arc::clone(&global_sem).try_acquire_owned(),
@@ -645,7 +664,7 @@ async fn run_https(
     let base_url = format_base_url(&cfg, "https", addr, 443);
     println!("https   listening on https://{addr}");
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = accept_conn(&listener).await;
         let peer_ip = peer.ip().to_canonical();
         let Some(acc) = current_tls(&tls_handle) else {
             drop(stream);
@@ -727,15 +746,25 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         Err(_) => return Ok(()),
     };
 
-    // Drain bounded headers (ignore request bodies; strictly read-only).
+    // Drain bounded headers under a single overall deadline (prevents slowloris).
     // Capture Host header so `www.<domain>` redirects natively to `<domain>`.
     let mut total_header_bytes = 0usize;
     let mut header_count = 0usize;
     let mut req_host: Option<String> = None;
     let mut logged_headers = serde_json::Map::new();
     let mut logged_hdr_bytes = 0usize;
+    let hdr_deadline = tokio::time::Instant::now() + READ_TIMEOUT;
     loop {
-        match read_line_limited(&mut buf, MAX_HTTP_HEADER_BYTES).await {
+        let hdr_res = match tokio::time::timeout_at(
+            hdr_deadline,
+            read_line_limited(&mut buf, MAX_HTTP_HEADER_BYTES),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => return Ok(()),
+        };
+        match hdr_res {
             Ok(Some(h)) => {
                 if h == "\r\n" || h == "\n" {
                     break;
@@ -843,12 +872,11 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 && req_path.starts_with('/')
                 && target_host.eq_ignore_ascii_case(host)
             {
-                let loc = format!("{scheme}://{host}{req_path}");
+                let loc = format!("{base_url}{req_path}");
                 let resp = format!(
                     "HTTP/1.1 301 Moved Permanently\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
-                writer.write_all(resp.as_bytes()).await?;
-                return writer.flush().await;
+                return write_all_timed(&mut writer, resp.as_bytes()).await;
             }
         }
     }
@@ -872,7 +900,12 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes }) => {
             write_http(&mut writer, 200, "OK", mime, &bytes, is_head).await
         }
-        ResolvedTarget::Static(StaticEntry::OnDisk { mime, len, path }) => {
+        ResolvedTarget::Static(StaticEntry::OnDisk { mime, path, .. }) => {
+            let Ok(file) = tokio::fs::File::open(&path).await else {
+                let body = render::html::render_error(404, "Not Found");
+                return write_http(&mut writer, 404, "Not Found", "text/html; charset=utf-8", body.as_bytes(), is_head).await;
+            };
+            let len = file.metadata().await?.len();
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
             );
@@ -880,7 +913,7 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             if is_head {
                 Ok(())
             } else {
-                stream_file_timed(&mut writer, &path).await
+                stream_open_file_timed(&mut writer, file).await
             }
         }
         ResolvedTarget::NotFound => {
@@ -926,7 +959,7 @@ async fn run_gopher(
     let base_url = format_base_url(&cfg, "gopher", addr, 70);
     println!("gopher  listening on gopher://{addr}");
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = accept_conn(&listener).await;
         let peer_ip = peer.ip().to_canonical();
         let (Ok(gp), Ok(pp)) = (
             Arc::clone(&global_sem).try_acquire_owned(),
@@ -1018,7 +1051,7 @@ async fn run_finger(
     let base_url = format_base_url(&cfg, "finger", addr, 79);
     println!("finger  listening on finger://{addr}");
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = accept_conn(&listener).await;
         let peer_ip = peer.ip().to_canonical();
         let (Ok(gp), Ok(pp)) = (
             Arc::clone(&global_sem).try_acquire_owned(),
@@ -1059,7 +1092,13 @@ async fn handle_finger(
     };
     let trimmed = query.trim();
     println!("proto=finger ip={peer_ip} req=\"{}\"", sanitize_log(trimmed, 256));
-    let cleaned = trimmed.strip_prefix("/W").map(str::trim).unwrap_or(trimmed);
+    let cleaned = if trimmed == "/W" {
+        ""
+    } else if let Some(rest) = trimmed.strip_prefix("/W ") {
+        rest.trim()
+    } else {
+        trimmed
+    };
     let target_path = if cleaned.is_empty() {
         "/".to_string()
     } else {
@@ -1128,7 +1167,7 @@ async fn run_spartan(
     let base_url = format_base_url(&cfg, "spartan", addr, 300);
     println!("spartan listening on spartan://{addr}");
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = accept_conn(&listener).await;
         let peer_ip = peer.ip().to_canonical();
         let (Ok(gp), Ok(pp)) = (
             Arc::clone(&global_sem).try_acquire_owned(),
@@ -1200,8 +1239,11 @@ async fn handle_spartan(
             write_all_timed(&mut writer, &bytes).await
         }
         ResolvedTarget::Static(StaticEntry::OnDisk { mime, path, .. }) => {
+            let Ok(file) = tokio::fs::File::open(&path).await else {
+                return write_all_timed(&mut writer, b"4 Not found\r\n").await;
+            };
             write_all_timed(&mut writer, format!("2 {mime}\r\n").as_bytes()).await?;
-            stream_file_timed(&mut writer, &path).await
+            stream_open_file_timed(&mut writer, file).await
         }
         ResolvedTarget::UnknownWrapper | ResolvedTarget::NotFound => {
             write_all_timed(&mut writer, b"4 Not found\r\n").await
@@ -1230,7 +1272,7 @@ async fn run_gemini(
     let base_url = format_base_url(&cfg, "gemini", addr, 1965);
     println!("gemini  listening on gemini://{addr}");
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = accept_conn(&listener).await;
         let peer_ip = peer.ip().to_canonical();
         let Some(acc) = current_tls(&tls_handle) else {
             drop(stream);
@@ -1282,13 +1324,24 @@ async fn handle_gemini(
     };
     let url = url.trim_end_matches(['\r', '\n']);
     println!("proto=gemini ip={peer_ip} req=\"{}\"", sanitize_log(url, 256));
-    let Some(rest) = url.strip_prefix("gemini://") else {
+    let rest = if url.len() >= 9 && url[..9].eq_ignore_ascii_case("gemini://") {
+        &url[9..]
+    } else {
         return write_all_timed(&mut writer, b"59 Bad request\r\n").await;
     };
-    let req_path = match rest.find('/') {
-        Some(idx) => &rest[idx..],
-        None => "/",
+    let req_path = match rest.find(['/', '?']) {
+        Some(idx) => {
+            let tail = &rest[idx..];
+            if tail.starts_with('?') {
+                // Keep query string even when client omits trailing slash.
+                format!("/{tail}")
+            } else {
+                tail.to_string()
+            }
+        }
+        None => "/".to_string(),
     };
+    let req_path = req_path.as_str();
     let with_wrapper = extract_with_param(req_path);
     let site = current_site(&site_handle);
 
@@ -1309,8 +1362,11 @@ async fn handle_gemini(
             write_all_timed(&mut writer, &bytes).await
         }
         ResolvedTarget::Static(StaticEntry::OnDisk { mime, path, .. }) => {
+            let Ok(file) = tokio::fs::File::open(&path).await else {
+                return write_all_timed(&mut writer, b"51 Not found\r\n").await;
+            };
             write_all_timed(&mut writer, format!("20 {mime}\r\n").as_bytes()).await?;
-            stream_file_timed(&mut writer, &path).await
+            stream_open_file_timed(&mut writer, file).await
         }
         ResolvedTarget::UnknownWrapper | ResolvedTarget::NotFound => {
             write_all_timed(&mut writer, b"51 Not found\r\n").await
@@ -1333,7 +1389,7 @@ async fn run_ansi(
     let base_url = format_base_url(&cfg, "ansi", addr, 23);
     println!("ansi    listening on tcp://{addr} (RFC 854 IAC enabled)");
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = accept_conn(&listener).await;
         let peer_ip = peer.ip().to_canonical();
         let (Ok(gp), Ok(pp)) = (
             Arc::clone(&global_sem).try_acquire_owned(),
@@ -1386,22 +1442,51 @@ pub fn render_ansi_route(
             }
             (s, links, None, None)
         }
-        ResolvedTarget::Static(StaticEntry::InMemory { bytes, .. }) => {
-            let txt = String::from_utf8_lossy(&bytes).replace('\n', "\r\n");
-            (txt, Vec::new(), None, None)
-        }
-        ResolvedTarget::Static(StaticEntry::OnDisk { path, .. }) => {
-            const MAX_ANSI_STATIC_BYTES: u64 = 256 * 1024;
-            let txt = match fs::metadata(&path) {
-                Ok(meta) if meta.len() > MAX_ANSI_STATIC_BYTES => {
-                    "File too large to display over ANSI/SSH\r\n".to_string()
+        ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes }) => {
+            const MAX_ANSI_STATIC_BYTES: usize = 256 * 1024;
+            if !mime.starts_with("text/")
+                && *mime != "application/json"
+                && *mime != "application/xml"
+            {
+                return (
+                    format!("Binary file ({mime}, {} bytes) — download over HTTP/HTTPS/Gemini/Gopher.\r\n", bytes.len()),
+                    Vec::new(),
+                    None,
+                    None,
+                );
+            }
+            if bytes.len() > MAX_ANSI_STATIC_BYTES {
+                return (
+                    "File too large to display over ANSI/SSH\r\n".to_string(),
+                    Vec::new(),
+                    None,
+                    None,
+                );
+            }
+            let raw = String::from_utf8_lossy(&bytes);
+            let mut safe = String::with_capacity(raw.len());
+            for ch in raw.chars() {
+                match ch {
+                    '\n' => {
+                        if !safe.ends_with('\r') {
+                            safe.push('\r');
+                        }
+                        safe.push('\n');
+                    }
+                    '\r' | '\t' => safe.push(ch),
+                    c if c.is_control() => {}
+                    c => safe.push(c),
                 }
-                Ok(_) => fs::read_to_string(&path)
-                    .unwrap_or_else(|_| "File unreadable\r\n".to_string())
-                    .replace('\n', "\r\n"),
-                Err(_) => "File unreadable\r\n".to_string(),
-            };
-            (txt, Vec::new(), None, None)
+            }
+            (safe, Vec::new(), None, None)
+        }
+        ResolvedTarget::Static(StaticEntry::OnDisk { mime, .. }) => {
+            (
+                format!("File too large to display over ANSI/SSH ({mime}) — download over HTTP/HTTPS/Gemini/Gopher.\r\n"),
+                Vec::new(),
+                None,
+                None,
+            )
         }
         ResolvedTarget::UnknownWrapper | ResolvedTarget::NotFound => (
             "\x1b[31mNot found\x1b[0m\r\n".to_string(),
@@ -1494,6 +1579,7 @@ async fn handle_ansi(
         render_ansi_frame(&mut writer, &cfg, &site_handle, &current, &base_url, None).await?;
 
     let mut last_was_cr = false;
+    let mut esc = ssh::EscState::None;
 
     loop {
         let n = match tokio::time::timeout(INTERACTIVE_IDLE_TIMEOUT, reader.read(&mut raw_buf)).await
@@ -1509,22 +1595,99 @@ async fn handle_ansi(
         let mut cmds: Vec<String> = Vec::new();
         for ev in events {
             match ev {
+                TelnetEvent::Data(b) if esc != ssh::EscState::None => {
+                    match esc {
+                        ssh::EscState::Start => match b {
+                            b'[' | b'O' => {
+                                esc = ssh::EscState::Csi;
+                                continue;
+                            }
+                            b']' => {
+                                esc = ssh::EscState::Osc;
+                                continue;
+                            }
+                            _ => {
+                                esc = ssh::EscState::None;
+                                // Fall through for lone ESC followed by printable key.
+                            }
+                        },
+                        ssh::EscState::Csi => {
+                            if (0x40..=0x7e).contains(&b) {
+                                esc = ssh::EscState::None;
+                            }
+                            continue;
+                        }
+                        ssh::EscState::Osc => {
+                            if b == 0x07 || b == 0x9c || b == 0x5c {
+                                esc = ssh::EscState::None;
+                            }
+                            continue;
+                        }
+                        ssh::EscState::None => {}
+                    }
+                    if b == 0x1b {
+                        last_was_cr = false;
+                        esc = ssh::EscState::Start;
+                    } else if b == b'\r' {
+                        last_was_cr = true;
+                        let cmd = std::mem::take(&mut cmd_buf);
+                        if cmds.len() < ssh::MAX_CMDS_PER_CHUNK
+                            && !(cmd.is_empty() && cmds.last().is_some_and(String::is_empty))
+                        {
+                            cmds.push(cmd);
+                        }
+                    } else if b == b'\n' {
+                        if std::mem::take(&mut last_was_cr) {
+                            continue;
+                        }
+                        let cmd = std::mem::take(&mut cmd_buf);
+                        if cmds.len() < ssh::MAX_CMDS_PER_CHUNK
+                            && !(cmd.is_empty() && cmds.last().is_some_and(String::is_empty))
+                        {
+                            cmds.push(cmd);
+                        }
+                    } else if b == 0x03 {
+                        last_was_cr = false;
+                        if cmds.len() < ssh::MAX_CMDS_PER_CHUNK {
+                            cmds.push("q".to_string());
+                        }
+                    } else if b == 0x7f || b == 0x08 {
+                        last_was_cr = false;
+                        cmd_buf.pop();
+                    } else if (0x20..=0x7e).contains(&b) && cmd_buf.len() < MAX_TELNET_CMD_LEN {
+                        last_was_cr = false;
+                        cmd_buf.push(b as char);
+                    }
+                }
+                TelnetEvent::Data(0x1b) => {
+                    last_was_cr = false;
+                    esc = ssh::EscState::Start;
+                }
                 TelnetEvent::Data(b'\r') => {
                     last_was_cr = true;
                     let cmd = std::mem::take(&mut cmd_buf);
-                    cmds.push(cmd);
+                    if cmds.len() < ssh::MAX_CMDS_PER_CHUNK
+                        && !(cmd.is_empty() && cmds.last().is_some_and(String::is_empty))
+                    {
+                        cmds.push(cmd);
+                    }
                 }
                 TelnetEvent::Data(b'\n') => {
-                    if last_was_cr {
-                        last_was_cr = false;
+                    if std::mem::take(&mut last_was_cr) {
                         continue;
                     }
                     let cmd = std::mem::take(&mut cmd_buf);
-                    cmds.push(cmd);
+                    if cmds.len() < ssh::MAX_CMDS_PER_CHUNK
+                        && !(cmd.is_empty() && cmds.last().is_some_and(String::is_empty))
+                    {
+                        cmds.push(cmd);
+                    }
                 }
                 TelnetEvent::Data(0x03) | TelnetEvent::Interrupt => {
                     last_was_cr = false;
-                    cmds.push("q".to_string());
+                    if cmds.len() < ssh::MAX_CMDS_PER_CHUNK {
+                        cmds.push("q".to_string());
+                    }
                 }
                 TelnetEvent::Data(0x7f) | TelnetEvent::Data(0x08) | TelnetEvent::EraseChar => {
                     last_was_cr = false;
@@ -1573,21 +1736,25 @@ async fn handle_ansi(
             {
                 // re-render
             } else if cmd.starts_with('/') {
-                if history.len() > 64 {
-                    history.remove(0);
+                if cmd != current {
+                    if history.len() >= 64 {
+                        history.remove(0);
+                    }
+                    history.push(current);
+                    current = cmd.to_string();
                 }
-                history.push(current);
-                current = cmd.to_string();
             } else if let Ok(idx) = cmd.parse::<usize>() {
                 if let Some((_, target, is_internal)) =
                     links.iter().find(|(num, _, _)| *num == idx)
                 {
                     if *is_internal {
-                        if history.len() > 64 {
-                            history.remove(0);
+                        if target != &current {
+                            if history.len() >= 64 {
+                                history.remove(0);
+                            }
+                            history.push(current);
+                            current = target.clone();
                         }
-                        history.push(current);
-                        current = target.clone();
                     } else {
                         status_msg = Some(format!("External link (not fetched): {target}"));
                     }

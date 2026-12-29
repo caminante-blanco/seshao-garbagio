@@ -12,10 +12,10 @@ use tokio::sync::Semaphore;
 
 const MAX_CHANNELS_PER_CLIENT: usize = 4;
 const MAX_INPUT_BUF_LEN: usize = 256;
-const MAX_CMDS_PER_CHUNK: usize = 8;
+pub(crate) const MAX_CMDS_PER_CHUNK: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum EscState {
+pub(crate) enum EscState {
     None,
     Start,
     Csi,
