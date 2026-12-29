@@ -1,0 +1,72 @@
+# seshao-garbagio
+
+Throwaway proof-of-concept server and minimal `seshao-lang` evaluator supporting:
+
+- **HTTP (HTML)** on `127.0.0.1:8080`
+- **Gopher (RFC 1436)** on `127.0.0.1:7070`
+- **Finger (RFC 1288)** on `127.0.0.1:7979`
+- **Spartan** on `127.0.0.1:3000`
+- **Gemini (TLS 1.2+)** on `127.0.0.1:1965`
+
+See [`SPEC.md`](./SPEC.md) for the bare-minimum language specification.
+
+## Run
+
+```bash
+cargo run --bin seshao-garbagio -- config.toml
+```
+
+## Emacs Tree-sitter & LSP
+
+The compiled grammar (`libtree-sitter-seshao.so`), queries, Emacs major mode, and LSP server (`seshao-lsp`) are included.
+
+Add to your Emacs config (and put `target/debug/seshao-lsp` or `target/release/seshao-lsp` on `PATH`, or customize `seshao-lsp-command`):
+
+```elisp
+(add-to-list 'load-path "/home/caminante/code/git_repos/seshao-garbagio/emacs")
+(add-to-list 'treesit-extra-load-path "/home/caminante/code/git_repos/seshao-garbagio/tree-sitter-seshao")
+(require 'seshao-ts-mode)
+;; Optional: start LSP automatically with Eglot
+(add-hook 'seshao-ts-mode-hook #'eglot-ensure)
+```
+
+`seshao-lsp` supports diagnostics (parse + eval errors with upstream `defs.seshao`), hover docs, completions, go-to-definition, and document symbols over stdio JSON-RPC 2.0.
+
+## Interactive Side-by-Side Preview
+
+```bash
+# Opens a tiled tmux session (HTTP/lynx, Gopher/lynx, Gemini/amfora, Finger/less, Spartan/less)
+./scripts/preview.sh /
+
+# Non-interactive snapshot of all 5 protocols
+./scripts/preview.sh --dump /
+```
+
+## Server Notes
+
+- **Finger level linearization** (server rendering choice, not part of `SPEC.md`): requesting `/` or a directory path (e.g., `/sub/`) linearizes all `.seshao` posts directly at that level in reverse chronological order (`:-created-at`, newest first) and appends links to nested subdirectories.
+
+## Quick Smoke Tests
+
+```bash
+# HTTP / HTML
+curl -s http://127.0.0.1:8080/
+
+# Gopher
+printf '/\r\n' | nc 127.0.0.1 7070
+
+# Finger
+printf '\r\n' | nc 127.0.0.1 7979
+
+# Spartan
+printf '127.0.0.1 / 0\r\n' | nc 127.0.0.1 3000
+
+# Gemini (self-signed dev cert)
+printf 'gemini://127.0.0.1:1965/\r\n' | openssl s_client -quiet -connect 127.0.0.1:1965 2>/dev/null
+```
+
+## Tests
+
+```bash
+cargo test
+```

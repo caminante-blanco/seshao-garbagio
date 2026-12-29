@@ -1,0 +1,2 @@
+(def :callout (input) ()
+  (quote (bold :input)))

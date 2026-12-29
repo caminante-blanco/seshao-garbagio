@@ -1,0 +1,21 @@
+{
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/config.schema.json",
+  "grammars": [
+    {
+      "name": "seshao",
+      "camelcase": "Seshao",
+      "scope": "source.seshao",
+      "path": ".",
+      "file-types": ["seshao"],
+      "highlights": "queries/highlights.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT",
+    "description": "Tree-sitter grammar for seshao-lang"
+  },
+  "bindings": {
+    "c": true
+  }
+}

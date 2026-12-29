@@ -1,0 +1,354 @@
+use crate::ast::{Document, Node};
+use crate::config::Config;
+use crate::render::{rewrite_dir_seshao, rewrite_seshao_ref};
+
+struct HtmlCtx<'a> {
+    cfg: &'a Config,
+    notes: Vec<Vec<Node>>,
+    in_para: bool,
+}
+
+impl<'a> HtmlCtx<'a> {
+    fn open_p(&mut self, out: &mut String) {
+        if !self.in_para {
+            out.push_str("<p>");
+            self.in_para = true;
+        }
+    }
+
+    fn close_p(&mut self, out: &mut String) {
+        if self.in_para {
+            out.push_str("</p>\n");
+            self.in_para = false;
+        }
+    }
+
+    fn render_nodes(&mut self, nodes: &[Node], out: &mut String, allow_para: bool) {
+        for node in nodes {
+            self.render_node(node, out, allow_para);
+        }
+    }
+
+    fn render_node(&mut self, node: &Node, out: &mut String, allow_para: bool) {
+        match node {
+            Node::Text(s) => {
+                if !allow_para {
+                    for (idx, part) in s.split('\n').enumerate() {
+                        if idx > 0 {
+                            out.push_str("<br>");
+                        }
+                        out.push_str(&escape_html(part));
+                    }
+                    return;
+                }
+                let parts: Vec<&str> = s.split('\n').collect();
+                for (idx, part) in parts.iter().enumerate() {
+                    if idx > 0 {
+                        self.close_p(out);
+                    }
+                    if !part.is_empty() {
+                        self.open_p(out);
+                        out.push_str(&escape_html(part));
+                    }
+                }
+            }
+            Node::Group(ns) => self.render_nodes(ns, out, allow_para),
+            Node::Section { id, children } => {
+                self.close_p(out);
+                if let Some(anchor) = id {
+                    out.push_str(&format!("<section id=\"{}\">\n", escape_attr(anchor)));
+                } else {
+                    out.push_str("<section>\n");
+                }
+                self.render_nodes(children, out, true);
+                self.close_p(out);
+                out.push_str("</section>\n");
+            }
+            Node::Heading { level, children } => {
+                self.close_p(out);
+                let tag = format!("h{}", (*level).clamp(1, 6));
+                out.push_str(&format!("<{tag}>"));
+                self.render_nodes(children, out, false);
+                out.push_str(&format!("</{tag}>\n"));
+            }
+            Node::Quote(children) => {
+                self.close_p(out);
+                out.push_str("<blockquote>\n");
+                self.render_nodes(children, out, true);
+                self.close_p(out);
+                out.push_str("</blockquote>\n");
+            }
+            Node::Line => {
+                self.close_p(out);
+                out.push_str("<hr>\n");
+            }
+            Node::Italic(children) => {
+                if allow_para {
+                    self.open_p(out);
+                }
+                out.push_str("<em>");
+                self.render_nodes(children, out, false);
+                out.push_str("</em>");
+            }
+            Node::Bold(children) => {
+                if allow_para {
+                    self.open_p(out);
+                }
+                out.push_str("<strong>");
+                self.render_nodes(children, out, false);
+                out.push_str("</strong>");
+            }
+            Node::Strikethrough(children) => {
+                if allow_para {
+                    self.open_p(out);
+                }
+                out.push_str("<del>");
+                self.render_nodes(children, out, false);
+                out.push_str("</del>");
+            }
+            Node::Literal(children) => {
+                if allow_para {
+                    self.open_p(out);
+                }
+                out.push_str("<code>");
+                self.render_nodes(children, out, false);
+                out.push_str("</code>");
+            }
+            Node::LiteralBlock { lang, content } => {
+                self.close_p(out);
+                match lang {
+                    Some(l) if !l.is_empty() => {
+                        out.push_str(&format!(
+                            "<pre><code class=\"language-{}\">{}</code></pre>\n",
+                            escape_attr(l),
+                            escape_html(content)
+                        ));
+                    }
+                    _ => {
+                        out.push_str(&format!("<pre><code>{}</code></pre>\n", escape_html(content)));
+                    }
+                }
+            }
+            Node::Color { hex, children } => {
+                if allow_para && !has_block_child(children) {
+                    self.open_p(out);
+                }
+                out.push_str(&format!("<span style=\"color: #{}\">", escape_attr(hex)));
+                self.render_nodes(children, out, allow_para && has_block_child(children));
+                out.push_str("</span>");
+            }
+            Node::Font { family, children } => {
+                if allow_para && !has_block_child(children) {
+                    self.open_p(out);
+                }
+                out.push_str(&format!(
+                    "<span style=\"font-family: {}\">",
+                    escape_attr(family)
+                ));
+                self.render_nodes(children, out, allow_para && has_block_child(children));
+                out.push_str("</span>");
+            }
+            Node::FontSize { size, children } => {
+                if allow_para && !has_block_child(children) {
+                    self.open_p(out);
+                }
+                out.push_str(&format!(
+                    "<span style=\"font-size: {}rem\">",
+                    escape_attr(size)
+                ));
+                self.render_nodes(children, out, allow_para && has_block_child(children));
+                out.push_str("</span>");
+            }
+            Node::UnorderedList(items) => {
+                self.close_p(out);
+                out.push_str("<ul>\n");
+                for item in items {
+                    out.push_str("<li>");
+                    self.render_node(item, out, false);
+                    out.push_str("</li>\n");
+                }
+                out.push_str("</ul>\n");
+            }
+            Node::OrderedList(items) => {
+                self.close_p(out);
+                out.push_str("<ol>\n");
+                for item in items {
+                    out.push_str("<li>");
+                    self.render_node(item, out, false);
+                    out.push_str("</li>\n");
+                }
+                out.push_str("</ol>\n");
+            }
+            Node::Table(rows) => {
+                self.close_p(out);
+                out.push_str("<table>\n");
+                for row in rows {
+                    out.push_str("<tr>");
+                    let tag = if row.header { "th" } else { "td" };
+                    for cell in &row.cells {
+                        out.push_str(&format!("<{tag}>"));
+                        self.render_nodes(cell, out, false);
+                        out.push_str(&format!("</{tag}>"));
+                    }
+                    out.push_str("</tr>\n");
+                }
+                out.push_str("</table>\n");
+            }
+            Node::Ref {
+                uri,
+                is_seshao,
+                with,
+                children,
+                ..
+            } => {
+                if allow_para {
+                    self.open_p(out);
+                }
+                let rewritten = if *is_seshao {
+                    rewrite_seshao_ref(&self.cfg.seshao_prefix, uri, with.as_deref())
+                } else {
+                    uri.clone()
+                };
+                out.push_str(&format!("<a href=\"{}\">", escape_attr(&rewritten)));
+                if children.is_empty() {
+                    out.push_str(&escape_html(&rewritten));
+                } else {
+                    self.render_nodes(children, out, false);
+                }
+                out.push_str("</a>");
+            }
+            Node::Image { uri, alt, .. } => {
+                if allow_para {
+                    self.open_p(out);
+                }
+                out.push_str(&format!(
+                    "<img src=\"{}\" alt=\"{}\">",
+                    escape_attr(uri),
+                    escape_attr(alt)
+                ));
+            }
+            Node::Note(children) => {
+                if allow_para {
+                    self.open_p(out);
+                }
+                self.notes.push(children.clone());
+                let n = self.notes.len();
+                out.push_str(&format!(
+                    "<sup id=\"fnref-{n}\"><a href=\"#fn-{n}\">[{n}]</a></sup>"
+                ));
+            }
+            Node::CustomLogic { id, .. } => {
+                self.close_p(out);
+                if let Some(snippet) = self.cfg.resolve_custom_logic("http", id) {
+                    out.push_str(snippet);
+                    out.push('\n');
+                }
+            }
+            Node::Unknown { children, .. } => {
+                // Default fallback contract: unwrap and render children.
+                self.render_nodes(children, out, allow_para);
+            }
+        }
+    }
+}
+
+fn has_block_child(nodes: &[Node]) -> bool {
+    nodes.iter().any(|n| {
+        matches!(
+            n,
+            Node::Section { .. }
+                | Node::Heading { .. }
+                | Node::Quote(_)
+                | Node::Line
+                | Node::LiteralBlock { .. }
+                | Node::UnorderedList(_)
+                | Node::OrderedList(_)
+                | Node::Table(_)
+                | Node::CustomLogic { .. }
+        )
+    })
+}
+
+pub fn render_document(doc: &Document, cfg: &Config) -> String {
+    let title = doc
+        .title()
+        .unwrap_or_else(|| cfg.site_title.clone());
+
+    let mut meta_tags = String::new();
+    for (k, v) in &doc.metadata {
+        meta_tags.push_str(&format!(
+            "  <meta name=\"{}\" content=\"{}\">\n",
+            escape_attr(k),
+            escape_attr(&v.as_str_lossy())
+        ));
+    }
+
+    let mut ctx = HtmlCtx {
+        cfg,
+        notes: Vec::new(),
+        in_para: false,
+    };
+    let mut body = String::new();
+    ctx.render_nodes(&doc.body, &mut body, true);
+    ctx.close_p(&mut body);
+
+    if !ctx.notes.is_empty() {
+        body.push_str("<hr>\n<section class=\"footnotes\">\n<ol>\n");
+        let notes = std::mem::take(&mut ctx.notes);
+        for (idx, note_nodes) in notes.iter().enumerate() {
+            let n = idx + 1;
+            body.push_str(&format!("<li id=\"fn-{n}\">"));
+            ctx.render_nodes(note_nodes, &mut body, false);
+            body.push_str(&format!(" <a href=\"#fnref-{n}\">↩</a></li>\n"));
+        }
+        body.push_str("</ol>\n</section>\n");
+    }
+
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>{}</title>\n{}  <style>\n    body {{ max-width: 72ch; margin: 2rem auto; padding: 0 1rem; font-family: system-ui, sans-serif; line-height: 1.55; }}\n    pre {{ background: #f4f4f4; padding: 0.75rem; overflow-x: auto; }}\n    blockquote {{ border-left: 3px solid #999; margin-left: 0; padding-left: 1rem; color: #555; }}\n    table {{ border-collapse: collapse; margin: 1rem 0; }}\n    th, td {{ border: 1px solid #ccc; padding: 0.35rem 0.6rem; }}\n  </style>\n</head>\n<body>\n{}\n</body>\n</html>\n",
+        escape_html(&title),
+        meta_tags,
+        body
+    )
+}
+
+pub fn render_directory(cfg: &Config, title: &str, entries: &[(String, String, bool)]) -> String {
+    let mut items = String::new();
+    for (name, href, is_dir) in entries {
+        let label = if *is_dir {
+            format!("{name}/")
+        } else {
+            name.clone()
+        };
+        let link = rewrite_dir_seshao(&cfg.seshao_prefix, href);
+        items.push_str(&format!(
+            "  <li><a href=\"{}\">{}</a></li>\n",
+            escape_attr(&link),
+            escape_html(&label)
+        ));
+    }
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>{}</title></head>\n<body>\n<h1>{}</h1>\n<ul>\n{}</ul>\n</body>\n</html>\n",
+        escape_html(title),
+        escape_html(title),
+        items
+    )
+}
+
+pub fn render_error(code: u16, msg: &str) -> String {
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>{code} {}</title></head>\n<body><h1>{code}</h1><p>{}</p></body>\n</html>\n",
+        escape_html(msg),
+        escape_html(msg)
+    )
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn escape_attr(s: &str) -> String {
+    escape_html(s).replace('"', "&quot;")
+}

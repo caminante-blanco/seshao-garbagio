@@ -1,0 +1,17 @@
+content_root = "./content"
+http_socket = "127.0.0.1:8080"
+gopher_socket = "127.0.0.1:7070"
+finger_socket = "127.0.0.1:7979"
+spartan_socket = "127.0.0.1:3000"
+gemini_socket = "127.0.0.1:1965"
+gemini_cert = "./certs/cert.pem"
+gemini_key = "./certs/key.pem"
+site_title = "SESHAO Garbagio"
+
+[custom_logic.http]
+spotify-now-playing = "./content/custom/now-playing.html"
+theme-dark = "./content/custom/theme-dark.html"
+theme-light = "./content/custom/theme-light.html"
+
+[custom_logic.text]
+spotify-now-playing = "[now playing: stub - configure in config.toml]"

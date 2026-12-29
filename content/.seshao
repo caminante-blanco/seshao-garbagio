@@ -1,0 +1,51 @@
+@ Upstream shared defaults loaded from content_root down to each document.
+
+(def :newline () ()
+  (text :newline))
+
+(def :t (input) ()
+  (text :input))
+
+@ Dynamically scoped color slots (Common Lisp special-variable style).
+(* :heading-color (# 458588))
+(* :italic-color (# b57614))
+(* :bold-color (# cc241d))
+
+@ Single canonical lexical definitions reading the dynamic color slots.
+(def :heading (level body) ()
+  (heading :level (color (* :heading-color) :body)))
+
+(def :italic (body) ()
+  (italic (color (* :italic-color) :body)))
+
+(def :bold (body) ()
+  (bold (color (* :bold-color) :body)))
+
+@ Reusable theme-switcher link bar for any page (pass its :-seshao path).
+(def :theme-links (target) ()
+  (section :-id [theme-switcher]
+    (text [Theme: ])
+    (ref :-seshao :target :-with :light (text [Light]))
+    (text [ | ])
+    (ref :-seshao :target :-with :dark (text [Dark]))
+    (text [ | ])
+    (ref :-seshao :target :-with :large (text [Large]))
+    (line)))
+
+@ Theme wrappers usable via `:-with :dark`, `:-with :light`, `:-with :large`.
+(def :dark (input)
+  ((* :heading-color (# 83a598))
+   (* :italic-color (# fabd2f))
+   (* :bold-color (# fb4934)))
+  ((custom-logic :theme-dark)
+   (input)))
+
+(def :light (input)
+  ((* :heading-color (# 458588))
+   (* :italic-color (# b57614))
+   (* :bold-color (# cc241d)))
+  ((custom-logic :theme-light)
+   (input)))
+
+(def :large (input) ()
+  (font-size (+ 1.25) :input))
