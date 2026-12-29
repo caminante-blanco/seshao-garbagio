@@ -168,8 +168,8 @@ impl Handler for SeshaoSshHandler {
         println!(
             "proto=ssh ip={} event=auth_password user=\"{}\" pass=\"{}\"",
             self.peer_ip,
-            crate::sanitize_log(user, crate::MAX_LOG_LEN),
-            crate::sanitize_log(password, crate::MAX_LOG_LEN)
+            crate::sanitize_log(user, crate::MAX_LOG_LEN / 2),
+            crate::sanitize_log(password, crate::MAX_LOG_LEN / 2)
         );
         Ok(Auth::Accept)
     }
@@ -182,8 +182,8 @@ impl Handler for SeshaoSshHandler {
         println!(
             "proto=ssh ip={} event=auth_publickey user=\"{}\" alg=\"{}\" fp=\"{}\"",
             self.peer_ip,
-            crate::sanitize_log(user, crate::MAX_LOG_LEN),
-            crate::sanitize_log(key.algorithm.as_str(), crate::MAX_LOG_LEN),
+            crate::sanitize_log(user, crate::MAX_LOG_LEN / 2),
+            crate::sanitize_log(key.algorithm.as_str(), crate::MAX_LOG_LEN / 2),
             key.public_key.fingerprint(russh::keys::HashAlg::Sha256)
         );
         Ok(Auth::Accept)

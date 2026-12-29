@@ -49,6 +49,7 @@ Add to your Emacs config (and put `target/debug/seshao-lsp` or `target/release/s
 ## Server Notes
 
 - **Finger level linearization** (server rendering choice, not part of `SPEC.md`): requesting `/` or a directory path (e.g., `/sub/`) linearizes all `.seshao` posts directly at that level in reverse chronological order (`:-created-at`, newest first) and appends links to nested subdirectories.
+- **Request logging cap (`MAX_LOG_LEN`):** `sanitize_log` caps single-field log values at `15 KiB` (and `7.5 KiB` per field on multi-field SSH `auth_password` / `auth_publickey` lines) so every log line stays under Docker's `16 KiB` `journald` chunk limit.
 
 ## Quick Smoke Tests
 
