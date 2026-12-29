@@ -1,4 +1,4 @@
-content_root = "./content"
+content_root = "../seshao-site"
 http_socket = "127.0.0.1:8080"
 gopher_socket = "127.0.0.1:7070"
 finger_socket = "127.0.0.1:7979"
@@ -12,9 +12,9 @@ ssh_host_key = "./certs/ssh_host_ed25519_key"
 site_title = "SESHAO Garbagio"
 
 [custom_logic.http]
-spotify-now-playing = "./content/custom/now-playing.html"
-theme-dark = "./content/custom/theme-dark.html"
-theme-light = "./content/custom/theme-light.html"
+spotify-now-playing = "../seshao-site/custom/now-playing.html"
+theme-dark = "../seshao-site/custom/theme-dark.html"
+theme-light = "../seshao-site/custom/theme-light.html"
 
 [custom_logic.text]
 spotify-now-playing = "[now playing: stub - configure in config.toml]"
