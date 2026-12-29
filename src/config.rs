@@ -20,6 +20,8 @@ pub struct Config {
     pub gemini_cert: Option<PathBuf>,
     pub gemini_key: Option<PathBuf>,
     pub ssh_host_key: Option<PathBuf>,
+    /// Optional ACME HTTP-01 webroot (serves `/.well-known/acme-challenge/<token>` on HTTP).
+    pub acme_webroot: Option<PathBuf>,
     #[serde(default = "default_site_title")]
     pub site_title: String,
     /// Optional public hostname used when emitting absolute links in plain-text outputs.
@@ -137,6 +139,13 @@ impl Config {
                 base_dir.join(key)
             } else {
                 key
+            });
+        }
+        if let Some(webroot) = cfg.acme_webroot.take() {
+            cfg.acme_webroot = Some(if webroot.is_relative() {
+                base_dir.join(webroot)
+            } else {
+                webroot
             });
         }
 

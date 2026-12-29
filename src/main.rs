@@ -734,6 +734,51 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     let is_head = method == "HEAD";
     let req_path = parts[1];
 
+    // Optional ACME HTTP-01 challenge responder (served before www redirect, strict token filter).
+    if scheme == "http" {
+        if let Some(webroot) = cfg.acme_webroot.as_deref() {
+            if let Some(raw_token) = req_path.strip_prefix("/.well-known/acme-challenge/") {
+                let token = raw_token.split('?').next().unwrap_or(raw_token);
+                let valid = !token.is_empty()
+                    && token.len() <= 128
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                if valid {
+                    let challenge_path = webroot
+                        .join(".well-known")
+                        .join("acme-challenge")
+                        .join(token);
+                    match tokio::fs::read(&challenge_path).await {
+                        Ok(bytes) if bytes.len() <= 16 * 1024 => {
+                            return write_http(
+                                &mut writer,
+                                200,
+                                "OK",
+                                "text/plain; charset=utf-8",
+                                &bytes,
+                                is_head,
+                            )
+                            .await;
+                        }
+                        _ => {
+                            let body = render::html::render_error(404, "Not Found");
+                            return write_http(
+                                &mut writer,
+                                404,
+                                "Not Found",
+                                "text/html; charset=utf-8",
+                                body.as_bytes(),
+                                is_head,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Native 301 redirect: www.<configured-host> -> <configured-host> (no open redirect).
     if let Some(h) = req_host.as_deref() {
         let bare = h.split(':').next().unwrap_or(h);
