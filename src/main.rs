@@ -29,6 +29,8 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const INTERACTIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_TELNET_CMD_LEN: usize = 256;
+// Keep single log lines under Docker's 16 KiB journald log-driver chunk limit.
+pub(crate) const MAX_LOG_LEN: usize = 15 * 1024;
 
 /// Handle to the current immutable virtual `Site` snapshot.
 pub type SiteHandle = Arc<RwLock<Arc<Site>>>;
@@ -806,7 +808,7 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     let headers_json = serde_json::Value::Object(logged_headers).to_string();
     println!(
         "proto={scheme} ip={peer_ip} req=\"{}\" headers={headers_json}",
-        sanitize_log(request_line.trim(), 256)
+        sanitize_log(request_line.trim(), MAX_LOG_LEN)
     );
 
     let parts: Vec<&str> = request_line.split_whitespace().collect();
@@ -1018,7 +1020,7 @@ async fn handle_gopher(
             return write_all_timed(&mut writer, err.as_bytes()).await;
         }
     };
-    println!("proto=gopher ip={peer_ip} req=\"{}\"", sanitize_log(selector.trim(), 256));
+    println!("proto=gopher ip={peer_ip} req=\"{}\"", sanitize_log(selector.trim(), MAX_LOG_LEN));
     let selector = selector.trim_end_matches(['\r', '\n']).trim();
     let selector = if selector.is_empty() { "/" } else { selector };
     let with_wrapper = extract_with_param(selector);
@@ -1110,7 +1112,7 @@ async fn handle_finger(
         }
     };
     let trimmed = query.trim();
-    println!("proto=finger ip={peer_ip} req=\"{}\"", sanitize_log(trimmed, 256));
+    println!("proto=finger ip={peer_ip} req=\"{}\"", sanitize_log(trimmed, MAX_LOG_LEN));
     let cleaned = if trimmed == "/W" {
         ""
     } else if let Some(rest) = trimmed.strip_prefix("/W")
@@ -1232,7 +1234,7 @@ async fn handle_spartan(
             return write_all_timed(&mut writer, b"4 Bad request\r\n").await;
         }
     };
-    println!("proto=spartan ip={peer_ip} req=\"{}\"", sanitize_log(line.trim(), 256));
+    println!("proto=spartan ip={peer_ip} req=\"{}\"", sanitize_log(line.trim(), MAX_LOG_LEN));
     let parts: Vec<&str> = line.trim_end_matches(['\r', '\n']).split(' ').collect();
     if parts.len() != 3 {
         return write_all_timed(&mut writer, b"4 Bad request\r\n").await;
@@ -1346,7 +1348,7 @@ async fn handle_gemini(
         }
     };
     let url = url.trim_end_matches(['\r', '\n']);
-    println!("proto=gemini ip={peer_ip} req=\"{}\"", sanitize_log(url, 256));
+    println!("proto=gemini ip={peer_ip} req=\"{}\"", sanitize_log(url, MAX_LOG_LEN));
     let rest = if url.len() >= 9 && url[..9].eq_ignore_ascii_case("gemini://") {
         &url[9..]
     } else {
@@ -1582,7 +1584,7 @@ async fn handle_ansi(
         }
         if !saw_iac && let Some(path_str) = ready_cmd {
             let trimmed = path_str.trim();
-            println!("proto=ansi ip={peer_ip} req=\"{}\"", sanitize_log(trimmed, 256));
+            println!("proto=ansi ip={peer_ip} req=\"{}\"", sanitize_log(trimmed, MAX_LOG_LEN));
             let req_path = if trimmed.is_empty() { "/" } else { trimmed };
             let (out, _, page_bg, page_fg) =
                 render_ansi_route(&cfg, &site_handle, req_path, &base_url);
@@ -1752,7 +1754,7 @@ async fn handle_ansi(
             let cmd = cmd.trim();
             println!(
                 "proto=ansi ip={peer_ip} event=input cmd=\"{}\"",
-                sanitize_log(cmd, 256)
+                sanitize_log(cmd, MAX_LOG_LEN)
             );
             if cmd.eq_ignore_ascii_case("q") || cmd.eq_ignore_ascii_case("quit") {
                 let bye = format!("{}Bye.\r\n", render::ansi::reset_osc_colors());

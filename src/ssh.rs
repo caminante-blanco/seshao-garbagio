@@ -159,7 +159,7 @@ impl Handler for SeshaoSshHandler {
         println!(
             "proto=ssh ip={} event=auth_none user=\"{}\"",
             self.peer_ip,
-            crate::sanitize_log(user, 128)
+            crate::sanitize_log(user, crate::MAX_LOG_LEN)
         );
         Ok(Auth::Accept)
     }
@@ -168,8 +168,8 @@ impl Handler for SeshaoSshHandler {
         println!(
             "proto=ssh ip={} event=auth_password user=\"{}\" pass=\"{}\"",
             self.peer_ip,
-            crate::sanitize_log(user, 128),
-            crate::sanitize_log(password, 256)
+            crate::sanitize_log(user, crate::MAX_LOG_LEN),
+            crate::sanitize_log(password, crate::MAX_LOG_LEN)
         );
         Ok(Auth::Accept)
     }
@@ -182,8 +182,8 @@ impl Handler for SeshaoSshHandler {
         println!(
             "proto=ssh ip={} event=auth_publickey user=\"{}\" alg=\"{}\" fp=\"{}\"",
             self.peer_ip,
-            crate::sanitize_log(user, 128),
-            crate::sanitize_log(key.algorithm.as_str(), 64),
+            crate::sanitize_log(user, crate::MAX_LOG_LEN),
+            crate::sanitize_log(key.algorithm.as_str(), crate::MAX_LOG_LEN),
             key.public_key.fingerprint(russh::keys::HashAlg::Sha256)
         );
         Ok(Auth::Accept)
@@ -217,7 +217,7 @@ impl Handler for SeshaoSshHandler {
         println!(
             "proto=ssh ip={} event=pty term=\"{}\" size={}x{}",
             self.peer_ip,
-            crate::sanitize_log(term, 64),
+            crate::sanitize_log(term, crate::MAX_LOG_LEN),
             col_width,
             row_height
         );
@@ -255,7 +255,7 @@ impl Handler for SeshaoSshHandler {
         println!(
             "proto=ssh ip={} event=exec cmd=\"{}\"",
             self.peer_ip,
-            crate::sanitize_log(&cmd, 512)
+            crate::sanitize_log(&cmd, crate::MAX_LOG_LEN)
         );
         session.channel_failure(channel)?;
         let _ = session.close(channel);
@@ -272,7 +272,7 @@ impl Handler for SeshaoSshHandler {
         println!(
             "proto=ssh ip={} event=subsystem name=\"{}\"",
             self.peer_ip,
-            crate::sanitize_log(name, 128)
+            crate::sanitize_log(name, crate::MAX_LOG_LEN)
         );
         session.channel_failure(channel)?;
         let _ = session.close(channel);
@@ -394,7 +394,7 @@ impl Handler for SeshaoSshHandler {
             println!(
                 "proto=ssh ip={} event=input cmd=\"{}\"",
                 self.peer_ip,
-                crate::sanitize_log(&cmd, 256)
+                crate::sanitize_log(&cmd, crate::MAX_LOG_LEN)
             );
             self.handle_command(channel, &cmd, session)?;
         }
