@@ -673,6 +673,22 @@ async fn run_https(
     }
 }
 
+fn sanitize_hdr_val(s: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_len));
+    for ch in s.chars() {
+        if out.len() >= max_len {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub(crate) fn sanitize_log(s: &str, max_len: usize) -> String {
     let mut out = String::with_capacity(s.len().min(max_len));
     for ch in s.chars() {
@@ -716,7 +732,8 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     let mut total_header_bytes = 0usize;
     let mut header_count = 0usize;
     let mut req_host: Option<String> = None;
-    let mut logged_headers = String::new();
+    let mut logged_headers = serde_json::Map::new();
+    let mut logged_hdr_bytes = 0usize;
     loop {
         match read_line_limited(&mut buf, MAX_HTTP_HEADER_BYTES).await {
             Ok(Some(h)) => {
@@ -735,22 +752,18 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     if req_host.is_none() && key.eq_ignore_ascii_case("host") {
                         req_host = Some(val.to_ascii_lowercase());
                     }
-                    if logged_headers.len() < 1024 {
-                        if !logged_headers.is_empty() {
-                            logged_headers.push_str("; ");
-                        }
-                        if key.eq_ignore_ascii_case("authorization")
+                    if logged_hdr_bytes < 2048 {
+                        let clean_k = sanitize_hdr_val(key, 64);
+                        let clean_v = if key.eq_ignore_ascii_case("authorization")
                             || key.eq_ignore_ascii_case("proxy-authorization")
                             || key.eq_ignore_ascii_case("cookie")
                         {
-                            logged_headers.push_str(&format!("{}: [redacted]", sanitize_log(key, 64)));
+                            "[redacted]".to_string()
                         } else {
-                            logged_headers.push_str(&format!(
-                                "{}: {}",
-                                sanitize_log(key, 64),
-                                sanitize_log(val, 256)
-                            ));
-                        }
+                            sanitize_hdr_val(val, 512)
+                        };
+                        logged_hdr_bytes += clean_k.len() + clean_v.len();
+                        logged_headers.insert(clean_k, serde_json::Value::String(clean_v));
                     }
                 }
             }
@@ -758,8 +771,9 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
+    let headers_json = serde_json::Value::Object(logged_headers).to_string();
     println!(
-        "proto={scheme} ip={peer_ip} req=\"{}\" headers=\"{logged_headers}\"",
+        "proto={scheme} ip={peer_ip} req=\"{}\" headers={headers_json}",
         sanitize_log(request_line.trim(), 256)
     );
 
