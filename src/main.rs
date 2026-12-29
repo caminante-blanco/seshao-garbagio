@@ -1094,7 +1094,9 @@ async fn handle_finger(
     println!("proto=finger ip={peer_ip} req=\"{}\"", sanitize_log(trimmed, 256));
     let cleaned = if trimmed == "/W" {
         ""
-    } else if let Some(rest) = trimmed.strip_prefix("/W ") {
+    } else if let Some(rest) = trimmed.strip_prefix("/W")
+        && rest.starts_with(|c: char| c.is_ascii_whitespace())
+    {
         rest.trim()
     } else {
         trimmed

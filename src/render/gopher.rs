@@ -705,6 +705,7 @@ mod tests {
             gemini_cert: None,
             gemini_key: None,
             ssh_host_key: None,
+            acme_webroot: None,
             site_title: "Test".to_string(),
             public_host: None,
             seshao_prefix: "/s".to_string(),

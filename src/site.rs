@@ -182,7 +182,7 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
             out.push_str(&"=".repeat(70));
             out.push_str("\r\nNested levels:\r\n");
             let base = finger_base_url.trim_end_matches('/');
-            for (name, href) in subdirs {
+            for (name, href) in &subdirs {
                 out.push_str(&format!("  {name}/ -> {base}{href}\r\n"));
             }
         }
