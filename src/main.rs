@@ -693,8 +693,10 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     // Drain bounded headers (ignore request bodies; strictly read-only).
+    // Capture Host header so `www.<domain>` redirects natively to `<domain>`.
     let mut total_header_bytes = 0usize;
     let mut header_count = 0usize;
+    let mut req_host: Option<String> = None;
     loop {
         match read_line_limited(&mut buf, MAX_HTTP_HEADER_BYTES).await {
             Ok(Some(h)) => {
@@ -706,6 +708,13 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 if header_count > MAX_HTTP_HEADERS || total_header_bytes > MAX_HTTP_HEADER_BYTES {
                     let body = render::html::render_error(431, "Request Header Fields Too Large");
                     return write_http(&mut writer, 431, "Request Header Fields Too Large", "text/html; charset=utf-8", body.as_bytes(), false).await;
+                }
+                if req_host.is_none() {
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("host") {
+                            req_host = Some(v.trim().to_ascii_lowercase());
+                        }
+                    }
                 }
             }
             _ => return Ok(()),
@@ -724,6 +733,26 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let is_head = method == "HEAD";
     let req_path = parts[1];
+
+    // Native 301 redirect: www.<host> -> <host> (no reverse proxy needed).
+    if let Some(h) = req_host.as_deref() {
+        let bare = h.split(':').next().unwrap_or(h);
+        if let Some(target_host) = bare.strip_prefix("www.") {
+            if !target_host.is_empty()
+                && req_path.starts_with('/')
+                && target_host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            {
+                let loc = format!("{scheme}://{target_host}{req_path}");
+                let resp = format!(
+                    "HTTP/1.1 301 Moved Permanently\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                writer.write_all(resp.as_bytes()).await?;
+                return writer.flush().await;
+            }
+        }
+    }
     let with_wrapper = extract_with_param(req_path);
     let site = current_site(&site_handle);
 
