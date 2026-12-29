@@ -354,7 +354,7 @@ pub fn render_document(doc: &Document, cfg: &Config) -> String {
     }
 
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>{}</title>\n{}  <style>\n    body {{ max-width: 72ch; margin: 2rem auto; padding: 0 1rem; font-family: system-ui, sans-serif; line-height: 1.55; }}\n{}    pre {{ background: #f4f4f4; padding: 0.75rem; overflow-x: auto; }}\n    blockquote {{ border-left: 3px solid #999; margin-left: 0; padding-left: 1rem; color: #555; }}\n    table {{ border-collapse: collapse; margin: 1rem 0; }}\n    th, td {{ border: 1px solid #ccc; padding: 0.35rem 0.6rem; }}\n  </style>\n</head>\n<body>\n{}\n</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <link rel=\"icon\" href=\"/favicon.png\" type=\"image/png\">\n  <title>{}</title>\n{}  <style>\n    body {{ max-width: 72ch; margin: 2rem auto; padding: 0 1rem; font-family: system-ui, sans-serif; line-height: 1.55; }}\n{}    pre {{ background: #f4f4f4; padding: 0.75rem; overflow-x: auto; }}\n    blockquote {{ border-left: 3px solid #999; margin-left: 0; padding-left: 1rem; color: #555; }}\n    table {{ border-collapse: collapse; margin: 1rem 0; }}\n    th, td {{ border: 1px solid #ccc; padding: 0.35rem 0.6rem; }}\n  </style>\n</head>\n<body>\n<main>\n{}\n</main>\n</body>\n</html>\n",
         escape_html(&title),
         meta_tags,
         page_theme_css,
