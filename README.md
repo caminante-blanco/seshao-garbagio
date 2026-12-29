@@ -14,6 +14,8 @@ See [`SPEC.md`](./SPEC.md) for the bare-minimum language specification.
 
 ## Run
 
+Site content lives in a separate repository ([`seshao-site`](https://github.com/caminante-blanco/seshao-site)); `config.toml` expects it cloned as a sibling directory (`../seshao-site`).
+
 ```bash
 cargo run --bin seshao-garbagio -- config.toml
 ```
