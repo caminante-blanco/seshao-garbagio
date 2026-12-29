@@ -7,6 +7,8 @@ Throwaway proof-of-concept server and minimal `seshao-lang` evaluator supporting
 - **Finger (RFC 1288)** on `127.0.0.1:7979`
 - **Spartan** on `127.0.0.1:3000`
 - **Gemini (TLS 1.2+)** on `127.0.0.1:1965`
+- **ANSI / Telnet-style TCP** on `127.0.0.1:2323` (interactive numbered links)
+- **SSH (ANSI)** on `127.0.0.1:2222` (anonymous read-only interactive session)
 
 See [`SPEC.md`](./SPEC.md) for the bare-minimum language specification.
 
@@ -35,7 +37,7 @@ Add to your Emacs config (and put `target/debug/seshao-lsp` or `target/release/s
 ## Interactive Side-by-Side Preview
 
 ```bash
-# Opens a tiled tmux session (HTTP/lynx, Gopher/lynx, Gemini/amfora, Finger/less, Spartan/less)
+# Opens HTTP in browser + full tmux windows (gopher, gemini, finger, spartan, ansi, ssh)
 ./scripts/preview.sh /
 
 # Non-interactive snapshot of all 5 protocols

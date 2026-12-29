@@ -12,8 +12,11 @@ pub struct Config {
     pub finger_socket: Option<SocketAddr>,
     pub spartan_socket: Option<SocketAddr>,
     pub gemini_socket: Option<SocketAddr>,
+    pub ansi_socket: Option<SocketAddr>,
+    pub ssh_socket: Option<SocketAddr>,
     pub gemini_cert: Option<PathBuf>,
     pub gemini_key: Option<PathBuf>,
+    pub ssh_host_key: Option<PathBuf>,
     #[serde(default = "default_site_title")]
     pub site_title: String,
     /// Optional public hostname used when emitting absolute links in plain-text outputs.
@@ -83,6 +86,13 @@ impl Config {
         }
         if let Some(key) = cfg.gemini_key.take() {
             cfg.gemini_key = Some(if key.is_relative() {
+                base_dir.join(key)
+            } else {
+                key
+            });
+        }
+        if let Some(key) = cfg.ssh_host_key.take() {
+            cfg.ssh_host_key = Some(if key.is_relative() {
                 base_dir.join(key)
             } else {
                 key

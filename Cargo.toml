@@ -16,6 +16,7 @@ name = "seshao-lsp"
 path = "src/bin/seshao_lsp.rs"
 
 [dependencies]
+russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-gcm"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1.14.0", features = ["std"] }
 serde = { version = "1.0.230", features = ["derive"] }

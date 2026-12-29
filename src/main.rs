@@ -1,3 +1,5 @@
+mod ssh;
+
 use seshao_garbagio::ast::Document;
 use seshao_garbagio::bake::bake_document;
 use seshao_garbagio::config::Config;
@@ -127,6 +129,23 @@ async fn main() {
         handles.push(tokio::spawn(async move {
             if let Err(e) = run_gemini(c, addr).await {
                 eprintln!("gemini server error: {e}");
+            }
+        }));
+    }
+    if let Some(addr) = cfg.ansi_socket {
+        let c = Arc::clone(&cfg);
+        handles.push(tokio::spawn(async move {
+            if let Err(e) = run_ansi(c, addr).await {
+                eprintln!("ansi server error: {e}");
+            }
+        }));
+    }
+    if let Some(addr) = cfg.ssh_socket {
+        let c = Arc::clone(&cfg);
+        handles.push(tokio::spawn(async move {
+            let base_url = format_base_url(&c, "ansi", addr, 22);
+            if let Err(e) = ssh::run_ssh(c, addr, base_url).await {
+                eprintln!("ssh server error: {e}");
             }
         }));
     }
@@ -785,4 +804,148 @@ async fn handle_gemini(
         ResolvedTarget::NotFound => writer.write_all(b"51 Not found\r\n").await?,
     }
     writer.flush().await
+}
+
+// ---------------------------------------------------------------------------
+// ANSI Truecolor TCP (tests style subscription for :color, :bold, :italic, :strikethrough)
+// ---------------------------------------------------------------------------
+
+async fn run_ansi(cfg: Arc<Config>, addr: SocketAddr) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    println!("ansi    listening on tcp://{addr}");
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let c = Arc::clone(&cfg);
+        let base_url = format_base_url(&cfg, "ansi", addr, 23);
+        tokio::spawn(async move {
+            let _ = handle_ansi(stream, c, base_url).await;
+        });
+    }
+}
+
+fn render_ansi_route(
+    cfg: &Config,
+    req_path: &str,
+    base_url: &str,
+) -> (String, Vec<(usize, String, bool)>) {
+    let with_wrapper = extract_with_param(req_path);
+    match resolve_target(cfg, req_path) {
+        ResolvedTarget::Seshao { path, .. } => {
+            match load_and_eval_seshao(cfg, &path, with_wrapper.as_deref()) {
+                Ok(doc) => {
+                    let page = render::ansi::render_page(&doc, cfg, base_url);
+                    (page.rendered, page.links)
+                }
+                Err(e) => (format!("\x1b[31mError: {e}\x1b[0m\r\n"), Vec::new()),
+            }
+        }
+        ResolvedTarget::Dir(dir) => {
+            let entries = list_directory_entries(&dir, &cfg.content_root);
+            let mut s = format!("\x1b[1mIndex of {req_path}\x1b[0m\r\n\r\n");
+            let mut links = Vec::new();
+            for (idx, (name, href, is_dir)) in entries.into_iter().enumerate() {
+                let n = idx + 1;
+                let target = if is_dir {
+                    format!("{href}/")
+                } else {
+                    render::rewrite_dir_seshao(&cfg.seshao_prefix, &href)
+                };
+                s.push_str(&format!("  \x1b[2m[{n}]\x1b[0m {name} ({target})\r\n"));
+                links.push((n, target, true));
+            }
+            (s, links)
+        }
+        ResolvedTarget::Static(path) => {
+            let txt = fs::read_to_string(&path).unwrap_or_else(|_| "Not found\r\n".to_string());
+            (txt.replace('\n', "\r\n"), Vec::new())
+        }
+        ResolvedTarget::NotFound => ("\x1b[31mNot found\x1b[0m\r\n".to_string(), Vec::new()),
+    }
+}
+
+async fn handle_ansi(
+    stream: TcpStream,
+    cfg: Arc<Config>,
+    base_url: String,
+) -> std::io::Result<()> {
+    let (reader, mut writer) = stream.into_split();
+    let mut buf = BufReader::new(reader);
+    let mut line = String::new();
+
+    // If a client sends an initial path immediately (one-shot `nc` / script), render it once and close.
+    let initial = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        buf.read_line(&mut line),
+    )
+    .await;
+
+    if let Ok(Ok(n)) = initial
+        && n > 0
+    {
+        let trimmed = line.trim();
+        let req_path = if trimmed.is_empty() { "/" } else { trimmed };
+        let (out, _) = render_ansi_route(&cfg, req_path, &base_url);
+        writer.write_all(out.as_bytes()).await?;
+        return writer.flush().await;
+    }
+
+    // Interactive BBS/Telnet session loop: numbered links, back, reload, /path, quit.
+    let mut current = "/".to_string();
+    let mut history: Vec<String> = Vec::new();
+    let mut status_msg: Option<String> = None;
+
+    loop {
+        let (out, links) = render_ansi_route(&cfg, &current, &base_url);
+        writer.write_all(b"\x1b[2J\x1b[H").await?;
+        writer.write_all(out.as_bytes()).await?;
+        if let Some(msg) = status_msg.take() {
+            writer
+                .write_all(format!("\r\n\x1b[33m{msg}\x1b[0m\r\n").as_bytes())
+                .await?;
+        }
+        let max_n = links.len();
+        let prompt = format!(
+            "\r\n\x1b[2m[{current}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m\r\n> "
+        );
+        writer.write_all(prompt.as_bytes()).await?;
+        writer.flush().await?;
+
+        line.clear();
+        let n = buf.read_line(&mut line).await?;
+        if n == 0 {
+            break;
+        }
+        let cmd = line.trim();
+        if cmd.eq_ignore_ascii_case("q") || cmd.eq_ignore_ascii_case("quit") {
+            writer.write_all(b"Bye.\r\n").await?;
+            writer.flush().await?;
+            break;
+        } else if cmd.eq_ignore_ascii_case("b") || cmd.eq_ignore_ascii_case("back") {
+            if let Some(prev) = history.pop() {
+                current = prev;
+            } else {
+                status_msg = Some("Already at the start of history.".to_string());
+            }
+        } else if cmd.eq_ignore_ascii_case("r") || cmd.eq_ignore_ascii_case("reload") || cmd.is_empty() {
+            continue;
+        } else if cmd.starts_with('/') {
+            history.push(current);
+            current = cmd.to_string();
+        } else if let Ok(idx) = cmd.parse::<usize>() {
+            if let Some((_, target, is_internal)) = links.iter().find(|(num, _, _)| *num == idx) {
+                if *is_internal {
+                    history.push(current);
+                    current = target.clone();
+                } else {
+                    status_msg = Some(format!("External link (not fetched): {target}"));
+                }
+            } else {
+                status_msg = Some(format!("No link [{idx}] on this page."));
+            }
+        } else {
+            status_msg = Some(format!("Unknown command: {cmd}"));
+        }
+    }
+
+    Ok(())
 }

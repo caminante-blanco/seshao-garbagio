@@ -3,8 +3,9 @@ set -euo pipefail
 
 # Interactive multi-protocol preview:
 # - HTTP opens in your real browser (xdg-open)
-# - Gopher (lynx), Gemini (amfora), Finger (nc | less), Spartan (nc | less) each get
-#   their own full tmux window (no splitting).
+# - Gopher (lynx), Gemini (amfora), Finger (nc | less), Spartan (nc | less),
+#   ANSI/Telnet (nc interactive), and SSH (ssh interactive) each get their own
+#   full tmux window (no splitting).
 #
 # Usage:
 #   ./scripts/preview.sh [path]          # browser + tmux windows (default: /)
@@ -32,6 +33,8 @@ if [[ "$DUMP" -eq 1 ]]; then
   printf '127.0.0.1 %s 0\r\n' "${REQ_PATH}" | nc -w 2 127.0.0.1 3000 || true
   echo "==================== GEMINI ($REQ_PATH) ===================="
   printf 'gemini://127.0.0.1:1965%s\r\n' "${REQ_PATH}" | openssl s_client -quiet -connect 127.0.0.1:1965 2>/dev/null || true
+  echo "==================== ANSI ($REQ_PATH) ===================="
+  printf '%s\r\n' "${REQ_PATH}" | nc -w 2 127.0.0.1 2323 || true
   exit 0
 fi
 
@@ -58,7 +61,13 @@ tmux new-window -t "$SESSION" -n "finger" \
 tmux new-window -t "$SESSION" -n "spartan" \
   "printf '127.0.0.1 %s 0\r\n' '${REQ_PATH}' | nc -w 2 127.0.0.1 3000 | less -R"
 
+tmux new-window -t "$SESSION" -n "ansi" \
+  "nc 127.0.0.1 2323"
+
+tmux new-window -t "$SESSION" -n "ssh" \
+  "ssh -tt -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 127.0.0.1"
+
 tmux select-window -t "$SESSION:gopher"
 
-echo "Opened HTTP in browser and launched tmux session '$SESSION' with windows: gopher, gemini, finger, spartan (click tabs or Ctrl-b n/p)."
+echo "Opened HTTP in browser and launched tmux session '$SESSION' with windows: gopher, gemini, finger, spartan, ansi, ssh (click tabs or Ctrl-b n/p)."
 exec tmux attach-session -t "$SESSION"
