@@ -504,6 +504,9 @@ fn resolve_target(
         } else if let Some(s) = rest.strip_suffix(".gopher") {
             (s, SeshaoFormat::Gopher)
         } else if let Some(s) = rest.strip_suffix(".seshao") {
+            if s == "/" {
+                return ResolvedTarget::NotFound;
+            }
             (s, SeshaoFormat::Raw)
         } else {
             (rest, SeshaoFormat::Native)
@@ -834,6 +837,22 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         .join(".well-known")
                         .join("acme-challenge")
                         .join(token);
+                    let meta_ok = matches!(
+                        tokio::fs::metadata(&challenge_path).await,
+                        Ok(m) if m.is_file() && m.len() <= 16 * 1024
+                    );
+                    if !meta_ok {
+                        let body = render::html::render_error(404, "Not Found");
+                        return write_http(
+                            &mut writer,
+                            404,
+                            "Not Found",
+                            "text/html; charset=utf-8",
+                            body.as_bytes(),
+                            is_head,
+                        )
+                        .await;
+                    }
                     match tokio::fs::read(&challenge_path).await {
                         Ok(bytes) if bytes.len() <= 16 * 1024 => {
                             return write_http(
@@ -1140,7 +1159,9 @@ async fn handle_finger(
             }
         }
         ResolvedTarget::Static(StaticEntry::InMemory { bytes, .. }) => {
-            let text = String::from_utf8_lossy(&bytes).replace('\n', "\r\n");
+            let text = String::from_utf8_lossy(&bytes)
+                .replace("\r\n", "\n")
+                .replace('\n', "\r\n");
             write_all_timed(&mut writer, text.as_bytes()).await
         }
         ResolvedTarget::Static(StaticEntry::OnDisk { path, .. }) => {
@@ -1598,6 +1619,15 @@ async fn handle_ansi(
         for ev in events {
             match ev {
                 TelnetEvent::Data(b) if esc != ssh::EscState::None => {
+                    if b == 0x03 {
+                        // Always allow Ctrl-C to abort an unterminated escape sequence.
+                        esc = ssh::EscState::None;
+                        last_was_cr = false;
+                        if cmds.len() < ssh::MAX_CMDS_PER_CHUNK {
+                            cmds.push("q".to_string());
+                        }
+                        continue;
+                    }
                     match esc {
                         ssh::EscState::Start => match b {
                             b'[' | b'O' => {
@@ -1605,7 +1635,7 @@ async fn handle_ansi(
                                 continue;
                             }
                             b']' => {
-                                esc = ssh::EscState::Osc;
+                                esc = ssh::EscState::Osc { saw_esc: false };
                                 continue;
                             }
                             _ => {
@@ -1619,9 +1649,11 @@ async fn handle_ansi(
                             }
                             continue;
                         }
-                        ssh::EscState::Osc => {
-                            if b == 0x07 || b == 0x9c || b == 0x5c {
+                        ssh::EscState::Osc { saw_esc } => {
+                            if b == 0x07 || b == 0x9c || (saw_esc && b == 0x5c) {
                                 esc = ssh::EscState::None;
+                            } else {
+                                esc = ssh::EscState::Osc { saw_esc: b == 0x1b };
                             }
                             continue;
                         }

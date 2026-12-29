@@ -102,6 +102,9 @@ fn collect_fingerprint(
             continue;
         };
         if meta.is_dir() {
+            if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                continue;
+            }
             if visited.insert(canon.clone()) {
                 collect_fingerprint(content_root, &canon, visited, out);
             }
@@ -252,7 +255,7 @@ fn walk_dir(
         let url_path = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
 
         if meta.is_dir() {
-            if is_dotfile {
+            if is_dotfile || entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
                 continue;
             }
             if !visited.insert(canon.clone()) {

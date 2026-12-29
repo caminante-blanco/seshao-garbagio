@@ -19,7 +19,7 @@ pub(crate) enum EscState {
     None,
     Start,
     Csi,
-    Osc,
+    Osc { saw_esc: bool },
 }
 
 struct AnsiSessionState {
@@ -291,6 +291,15 @@ impl Handler for SeshaoSshHandler {
 
         if let Some(state) = self.sessions.get_mut(&channel) {
             for &b in data {
+                if b == 0x03 && !matches!(state.esc, EscState::None) {
+                    // Always allow Ctrl-C to abort an unterminated escape sequence.
+                    state.esc = EscState::None;
+                    state.last_was_cr = false;
+                    if ready_cmds.len() < MAX_CMDS_PER_CHUNK {
+                        ready_cmds.push("q".to_string());
+                    }
+                    continue;
+                }
                 match state.esc {
                     EscState::Start => {
                         match b {
@@ -299,7 +308,7 @@ impl Handler for SeshaoSshHandler {
                                 continue;
                             }
                             b']' => {
-                                state.esc = EscState::Osc;
+                                state.esc = EscState::Osc { saw_esc: false };
                                 continue;
                             }
                             _ => {
@@ -314,9 +323,11 @@ impl Handler for SeshaoSshHandler {
                         }
                         continue;
                     }
-                    EscState::Osc => {
-                        if b == 0x07 || b == 0x9c || b == 0x5c {
+                    EscState::Osc { saw_esc } => {
+                        if b == 0x07 || b == 0x9c || (saw_esc && b == 0x5c) {
                             state.esc = EscState::None;
+                        } else {
+                            state.esc = EscState::Osc { saw_esc: b == 0x1b };
                         }
                         continue;
                     }
