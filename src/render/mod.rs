@@ -232,6 +232,82 @@ fn push_plain_text(node: &Node, out: &mut String) {
     }
 }
 
+/// Fit table column widths so the rendered table (`  | col | col |`) never exceeds `max_width`.
+pub fn fit_table_widths(natural: &[usize], max_width: usize) -> Vec<usize> {
+    let mut widths = natural.to_vec();
+    let num_cols = widths.len();
+    if num_cols == 0 {
+        return widths;
+    }
+    let overhead = 3 + 3 * num_cols; // "  |" + " cell |" per column
+    let budget = max_width.saturating_sub(overhead).max(num_cols);
+    while widths.iter().sum::<usize>() > budget {
+        let Some((idx, _)) = widths
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, w)| **w)
+        else {
+            break;
+        };
+        if widths[idx] <= 1 {
+            break;
+        }
+        widths[idx] -= 1;
+    }
+    widths
+}
+
+/// Wrap text to `max_width`, hard-breaking any single token wider than `max_width`.
+pub fn wrap_cell_lines(text: &str, max_width: usize) -> Vec<String> {
+    let limit = max_width.max(1);
+    let mut out = Vec::new();
+    for raw_line in text.split('\n') {
+        if raw_line.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        for word in raw_line.split_whitespace() {
+            let w_len = word.chars().count();
+            if current.is_empty() {
+                if w_len <= limit {
+                    current.push_str(word);
+                } else {
+                    push_hard_wrapped(word, limit, &mut out, &mut current);
+                }
+            } else if current.chars().count() + 1 + w_len <= limit {
+                current.push(' ');
+                current.push_str(word);
+            } else {
+                out.push(std::mem::take(&mut current));
+                if w_len <= limit {
+                    current.push_str(word);
+                } else {
+                    push_hard_wrapped(word, limit, &mut out, &mut current);
+                }
+            }
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+fn push_hard_wrapped(word: &str, limit: usize, out: &mut Vec<String>, current: &mut String) {
+    let mut chunk = String::new();
+    for ch in word.chars() {
+        if chunk.chars().count() == limit {
+            out.push(std::mem::take(&mut chunk));
+        }
+        chunk.push(ch);
+    }
+    *current = chunk;
+}
+
 pub fn wrap_lines(text: &str, max_width: usize) -> Vec<String> {
     let mut out = Vec::new();
     for raw_line in text.split('\n') {

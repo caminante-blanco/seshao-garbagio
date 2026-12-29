@@ -1,8 +1,10 @@
 use crate::ast::{Document, Node, TableRow};
 use crate::config::Config;
-use crate::render::{plain_text_of, rewrite_seshao_ref, wrap_lines};
+use crate::render::{
+    fit_table_widths, plain_text_of, rewrite_seshao_ref, wrap_cell_lines, wrap_lines,
+};
 
-const MAX_WIDTH: usize = 76;
+const MAX_WIDTH: usize = 70;
 
 struct FingerCtx<'a> {
     cfg: &'a Config,
@@ -273,6 +275,7 @@ impl<'a> FingerCtx<'a> {
                 widths[i] = widths[i].max(cell.chars().count());
             }
         }
+        let widths = fit_table_widths(&widths, MAX_WIDTH);
 
         let make_border = |fill: char| -> String {
             let mut b = String::from("  +");
@@ -287,12 +290,21 @@ impl<'a> FingerCtx<'a> {
 
         self.push_line(&make_border('-'));
         for (is_header, cells) in &text_rows {
-            let mut line = String::from("  |");
-            for (i, cell) in cells.iter().enumerate() {
-                let pad = widths[i].saturating_sub(cell.chars().count());
-                line.push_str(&format!(" {cell}{} |", " ".repeat(pad)));
+            let wrapped: Vec<Vec<String>> = cells
+                .iter()
+                .enumerate()
+                .map(|(i, c)| wrap_cell_lines(c, widths[i]))
+                .collect();
+            let height = wrapped.iter().map(|w| w.len()).max().unwrap_or(1);
+            for line_idx in 0..height {
+                let mut line = String::from("  |");
+                for (i, col_lines) in wrapped.iter().enumerate() {
+                    let piece = col_lines.get(line_idx).map(String::as_str).unwrap_or("");
+                    let pad = widths[i].saturating_sub(piece.chars().count());
+                    line.push_str(&format!(" {piece}{} |", " ".repeat(pad)));
+                }
+                self.push_line(&line);
             }
-            self.push_line(&line);
             if *is_header {
                 self.push_line(&make_border('='));
             }
@@ -352,17 +364,33 @@ impl<'a> FingerCtx<'a> {
                 self.ensure_blank_line();
                 match (*level).clamp(1, 6) {
                     1 => {
-                        let rule = "=".repeat(text.chars().count().min(MAX_WIDTH));
-                        self.push_line(&text);
-                        self.push_line(&rule);
+                        let wrapped = wrap_cell_lines(&text, MAX_WIDTH);
+                        let rule_len = wrapped
+                            .iter()
+                            .map(|l| l.chars().count())
+                            .max()
+                            .unwrap_or(0)
+                            .min(MAX_WIDTH);
+                        for line in &wrapped {
+                            self.push_line(line);
+                        }
+                        self.push_line(&"=".repeat(rule_len));
                     }
                     2 => {
-                        let rule = "-".repeat(text.chars().count().min(MAX_WIDTH));
-                        self.push_line(&text);
-                        self.push_line(&rule);
+                        let wrapped = wrap_cell_lines(&text, MAX_WIDTH);
+                        let rule_len = wrapped
+                            .iter()
+                            .map(|l| l.chars().count())
+                            .max()
+                            .unwrap_or(0)
+                            .min(MAX_WIDTH);
+                        for line in &wrapped {
+                            self.push_line(line);
+                        }
+                        self.push_line(&"-".repeat(rule_len));
                     }
                     _ => {
-                        self.push_line(&format!(":: {text}"));
+                        self.push_wrapped(&text, ":: ", "   ");
                     }
                 }
                 self.push_line("");
@@ -378,7 +406,7 @@ impl<'a> FingerCtx<'a> {
             Node::Line => {
                 self.flush_paragraph();
                 self.ensure_blank_line();
-                self.push_line(&format!("  {}", "- ".repeat(36).trim_end()));
+                self.push_line(&format!("  {}", "- ".repeat(33).trim_end()));
             }
             Node::Italic(ns) => {
                 let text = self.render_inline_str(ns);
@@ -490,12 +518,16 @@ pub fn render_document(doc: &Document, cfg: &Config, protocol: &str, base_url: &
         }
         let inner = MAX_WIDTH - 4;
         ctx.push_line(&format!("/{}\\", "_".repeat(inner + 2)));
-        let pad_t = inner.saturating_sub(t.chars().count());
-        ctx.push_line(&format!("| {t}{} |", " ".repeat(pad_t)));
+        for line in wrap_cell_lines(t, inner) {
+            let pad_t = inner.saturating_sub(line.chars().count());
+            ctx.push_line(&format!("| {line}{} |", " ".repeat(pad_t)));
+        }
         if !meta_parts.is_empty() {
             let meta = meta_parts.join("  |  ");
-            let pad_m = inner.saturating_sub(meta.chars().count());
-            ctx.push_line(&format!("| {meta}{} |", " ".repeat(pad_m)));
+            for line in wrap_cell_lines(&meta, inner) {
+                let pad_m = inner.saturating_sub(line.chars().count());
+                ctx.push_line(&format!("| {line}{} |", " ".repeat(pad_m)));
+            }
         }
         ctx.push_line(&format!("\\{}/", "_".repeat(inner + 2)));
     }

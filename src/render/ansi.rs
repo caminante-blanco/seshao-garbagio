@@ -1,8 +1,10 @@
 use crate::ast::{Document, Node, TableRow};
 use crate::config::Config;
-use crate::render::{plain_text_of, rewrite_seshao_ref, wrap_lines};
+use crate::render::{
+    fit_table_widths, plain_text_of, rewrite_seshao_ref, wrap_cell_lines, wrap_lines,
+};
 
-const MAX_WIDTH: usize = 78;
+const MAX_WIDTH: usize = 70;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SgrState {
@@ -77,14 +79,23 @@ fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     }
 }
 
-/// Format an SGR sequence that sets the given page background/foreground colors.
-pub fn page_base_sgr(bg: Option<(u8, u8, u8)>, fg: Option<(u8, u8, u8)>) -> String {
-    let s = SgrState {
-        bg,
-        fg,
-        ..Default::default()
-    };
-    s.to_ansi()
+/// Format OSC 11 / 10 sequences to set (or reset via 111 / 110) the terminal's page colors.
+pub fn page_osc_colors(bg: Option<(u8, u8, u8)>, fg: Option<(u8, u8, u8)>) -> String {
+    let mut out = String::new();
+    match bg {
+        Some((r, g, b)) => out.push_str(&format!("\x1b]11;#{r:02x}{g:02x}{b:02x}\x07")),
+        None => out.push_str("\x1b]111\x07"),
+    }
+    match fg {
+        Some((r, g, b)) => out.push_str(&format!("\x1b]10;#{r:02x}{g:02x}{b:02x}\x07")),
+        None => out.push_str("\x1b]110\x07"),
+    }
+    out
+}
+
+/// Format OSC 111 / 110 + SGR reset sequences to restore terminal defaults on exit.
+pub fn reset_osc_colors() -> &'static str {
+    "\x1b]111\x07\x1b]110\x07\x1b[0m"
 }
 
 /// Count display columns ignoring ANSI CSI escape sequences.
@@ -119,6 +130,7 @@ struct AnsiCtx<'a> {
     base_url: &'a str,
     out: String,
     cur_line: String,
+    page_bg: Option<(u8, u8, u8)>,
     base_sgr: SgrState,
     sgr_stack: Vec<SgrState>,
     refs: Vec<(usize, String, String, bool)>,
@@ -151,16 +163,8 @@ impl<'a> AnsiCtx<'a> {
     }
 
     fn push_line(&mut self, line: &str) {
-        let base = self.base_code();
-        if self.base_sgr.bg.is_some() {
-            self.out.push_str(&base);
-            self.out.push_str(line);
-            self.out.push_str(&base);
-            self.out.push_str("\x1b[K\x1b[0m\r\n");
-        } else {
-            self.out.push_str(line);
-            self.out.push_str("\x1b[0m\r\n");
-        }
+        self.out.push_str(line);
+        self.out.push_str("\x1b[0m\r\n");
         self.has_output = true;
         self.last_was_blank = visible_len(line) == 0;
     }
@@ -253,6 +257,9 @@ impl<'a> AnsiCtx<'a> {
                 Node::Literal(ns) => {
                     let mut next = self.cur_sgr();
                     next.bg_code = true;
+                    if next.bg.is_none() {
+                        next.bg = self.page_bg;
+                    }
                     self.sgr_stack.push(next);
                     self.apply_sgr(buf);
                     buf.push(' ');
@@ -355,11 +362,28 @@ impl<'a> AnsiCtx<'a> {
         self.push_line(&top);
 
         for raw in lines {
-            let pad = inner.saturating_sub(raw.chars().count());
-            self.push_line(&format!(
-                "  \x1b[2m│{base} {raw}{} \x1b[2m│{base}",
-                " ".repeat(pad)
-            ));
+            let mut rest = raw;
+            if rest.is_empty() {
+                self.push_line(&format!(
+                    "  \x1b[2m│{base} {} \x1b[2m│{base}",
+                    " ".repeat(inner)
+                ));
+                continue;
+            }
+            while !rest.is_empty() {
+                let take = rest
+                    .char_indices()
+                    .nth(inner)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(rest.len());
+                let chunk = &rest[..take];
+                let pad = inner.saturating_sub(chunk.chars().count());
+                self.push_line(&format!(
+                    "  \x1b[2m│{base} {chunk}{} \x1b[2m│{base}",
+                    " ".repeat(pad)
+                ));
+                rest = &rest[take..];
+            }
         }
         self.push_line(&format!("  \x1b[2m╰{}╯{base}", "─".repeat(total)));
     }
@@ -391,6 +415,7 @@ impl<'a> AnsiCtx<'a> {
                 widths[i] = widths[i].max(c.chars().count());
             }
         }
+        let widths = fit_table_widths(&widths, MAX_WIDTH);
 
         let border = |l: &str, m: &str, r: &str| {
             let mut s = format!("  \x1b[2m{l}");
@@ -407,17 +432,26 @@ impl<'a> AnsiCtx<'a> {
 
         self.push_line(&border("┌", "┬", "┐"));
         for (is_header, cells) in &text_rows {
-            let mut line = String::from("  \x1b[2m│");
-            line.push_str(&base);
-            for (i, c) in cells.iter().enumerate() {
-                let pad = widths[i].saturating_sub(c.chars().count());
-                if *is_header {
-                    line.push_str(&format!(" \x1b[1m{c}{base}{} \x1b[2m│{base}", " ".repeat(pad)));
-                } else {
-                    line.push_str(&format!(" {c}{} \x1b[2m│{base}", " ".repeat(pad)));
+            let wrapped: Vec<Vec<String>> = cells
+                .iter()
+                .enumerate()
+                .map(|(i, c)| wrap_cell_lines(c, widths[i]))
+                .collect();
+            let height = wrapped.iter().map(|w| w.len()).max().unwrap_or(1);
+            for line_idx in 0..height {
+                let mut line = String::from("  \x1b[2m│");
+                line.push_str(&base);
+                for (i, col_lines) in wrapped.iter().enumerate() {
+                    let piece = col_lines.get(line_idx).map(String::as_str).unwrap_or("");
+                    let pad = widths[i].saturating_sub(piece.chars().count());
+                    if *is_header {
+                        line.push_str(&format!(" \x1b[1m{piece}{base}{} \x1b[2m│{base}", " ".repeat(pad)));
+                    } else {
+                        line.push_str(&format!(" {piece}{} \x1b[2m│{base}", " ".repeat(pad)));
+                    }
                 }
+                self.push_line(&line);
             }
-            self.push_line(&line);
             if *is_header {
                 self.push_line(&border("├", "┼", "┤"));
             }
@@ -489,8 +523,16 @@ impl<'a> AnsiCtx<'a> {
                 self.sgr_stack.pop();
                 styled.push_str(&base);
 
-                let len = visible_len(&styled).min(MAX_WIDTH);
-                self.push_line(&styled);
+                let wrapped = wrap_ansi(&styled, MAX_WIDTH, "", "");
+                let len = wrapped
+                    .iter()
+                    .map(|l| visible_len(l))
+                    .max()
+                    .unwrap_or(0)
+                    .min(MAX_WIDTH);
+                for line in &wrapped {
+                    self.push_line(line);
+                }
                 match (*level).clamp(1, 6) {
                     1 => self.push_line(&format!("\x1b[2m{}{base}", "═".repeat(len))),
                     2 => self.push_line(&format!("\x1b[2m{}{base}", "─".repeat(len))),
@@ -613,17 +655,16 @@ pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
     let title = doc.title();
     let page_bg = doc.page_background.as_deref().and_then(parse_hex_rgb);
     let page_fg = doc.page_foreground.as_deref().and_then(parse_hex_rgb);
-    let base_sgr = SgrState {
-        bg: page_bg,
-        fg: page_fg,
-        ..Default::default()
-    };
+    // Page colors are applied via OSC 11 / OSC 10 in interactive sessions rather than
+    // SGR background fills on every line; keep `base_sgr` default so resets fall back cleanly.
+    let base_sgr = SgrState::default();
 
     let mut ctx = AnsiCtx {
         cfg,
         base_url,
         out: String::new(),
         cur_line: String::new(),
+        page_bg,
         base_sgr,
         sgr_stack: Vec::new(),
         refs: Vec::new(),
@@ -644,18 +685,22 @@ pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
         }
         let inner = MAX_WIDTH - 4;
         ctx.push_line(&format!("\x1b[2m╭{}╮{base}", "─".repeat(inner + 2)));
-        let pad_t = inner.saturating_sub(t.chars().count());
-        ctx.push_line(&format!(
-            "\x1b[2m│{base} \x1b[1m{t}{base}{} \x1b[2m│{base}",
-            " ".repeat(pad_t)
-        ));
+        for line in wrap_cell_lines(t, inner) {
+            let pad_t = inner.saturating_sub(line.chars().count());
+            ctx.push_line(&format!(
+                "\x1b[2m│{base} \x1b[1m{line}{base}{} \x1b[2m│{base}",
+                " ".repeat(pad_t)
+            ));
+        }
         if !meta.is_empty() {
             let m = meta.join("  ·  ");
-            let pad_m = inner.saturating_sub(m.chars().count());
-            ctx.push_line(&format!(
-                "\x1b[2m│{base} \x1b[2m{m}{base}{} \x1b[2m│{base}",
-                " ".repeat(pad_m)
-            ));
+            for line in wrap_cell_lines(&m, inner) {
+                let pad_m = inner.saturating_sub(line.chars().count());
+                ctx.push_line(&format!(
+                    "\x1b[2m│{base} \x1b[2m{line}{base}{} \x1b[2m│{base}",
+                    " ".repeat(pad_m)
+                ));
+            }
         }
         ctx.push_line(&format!("\x1b[2m╰{}╯{base}", "─".repeat(inner + 2)));
     }
@@ -733,7 +778,7 @@ mod tests {
     }
 
     #[test]
-    fn uses_document_page_background_and_foreground_with_sgr_el() {
+    fn exposes_page_colors_for_osc_11_without_sgr_el() {
         let doc = Document {
             metadata: BTreeMap::new(),
             page_background: Some("fbf1c7".to_string()),
@@ -765,10 +810,15 @@ mod tests {
         let page = render_page(&doc, &cfg, "tcp://127.0.0.1:2323");
         assert_eq!(page.page_bg, Some((0xfb, 0xf1, 0xc7)));
         assert_eq!(page.page_fg, Some((0x3c, 0x38, 0x36)));
-        assert!(page.rendered.contains("48;2;251;241;199"));
-        assert!(page.rendered.contains("38;2;60;56;54"));
-        assert!(page.rendered.contains("\x1b[K\x1b[0m\r\n"));
-        // Inline code on light bg uses a subtly darkened tint, not dark-gray 48;5;237.
+        assert_eq!(
+            page_osc_colors(page.page_bg, page.page_fg),
+            "\x1b]11;#fbf1c7\x07\x1b]10;#3c3836\x07"
+        );
+        assert_eq!(page_osc_colors(None, None), "\x1b]111\x07\x1b]110\x07");
+        // No per-line SGR page background fill or EL escape.
+        assert!(!page.rendered.contains("48;2;251;241;199"));
+        assert!(!page.rendered.contains("\x1b[K"));
+        // Inline code on light page bg still uses a subtly darkened tint, not dark-gray 48;5;237.
         assert!(!page.rendered.contains("48;5;237"));
     }
 }

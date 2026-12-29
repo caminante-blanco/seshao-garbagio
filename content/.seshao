@@ -37,18 +37,16 @@
     (line)))
 
 @ Theme wrappers usable via `:-with :dark`, `:-with :light`, `:-with :large`.
-@ When used via `:-with`, pre-eval sets the page colors directly; when used
-@ inline on a snippet, the `background`/`foreground` forms color that subtree.
+@ Pre-eval sets the document's root page colors/font-size directly (OSC 11/10 in
+@ ANSI/SSH, `body` styles in HTML).
 (def :dark (input)
   ((* :background (# 282828))
    (* :foreground (# ebdbb2))
    (* :heading-color (# 83a598))
    (* :italic-color (# fabd2f))
    (* :bold-color (# fb4934)))
-  (background (* :background)
-    (foreground (* :foreground)
-      ((custom-logic :theme-dark)
-       (input)))))
+  ((custom-logic :theme-dark)
+   (input)))
 
 (def :light (input)
   ((* :background (# fbf1c7))
@@ -56,10 +54,8 @@
    (* :heading-color (# 458588))
    (* :italic-color (# b57614))
    (* :bold-color (# cc241d)))
-  (background (* :background)
-    (foreground (* :foreground)
-      ((custom-logic :theme-light)
-       (input)))))
+  ((custom-logic :theme-light)
+   (input)))
 
 (def :large (input)
   ((* :font-size (+ 1.25)))

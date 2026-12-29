@@ -532,13 +532,13 @@ fn render_finger_level(
     let mut out = String::new();
     let level_label = if req_path.is_empty() { "/" } else { req_path };
     out.push_str(&format!("SESHAO Finger — {level_label} (newest first)\r\n"));
-    out.push_str(&"=".repeat(76));
+    out.push_str(&"=".repeat(70));
     out.push_str("\r\n\r\n");
 
     for (idx, (_, name, doc)) in posts.iter().enumerate() {
         if idx > 0 {
             out.push_str("\r\n");
-            out.push_str(&"=".repeat(76));
+            out.push_str(&"=".repeat(70));
             out.push_str("\r\n\r\n");
         }
         out.push_str(&format!("[file: {name}]\r\n"));
@@ -547,7 +547,7 @@ fn render_finger_level(
 
     if !subdirs.is_empty() {
         out.push_str("\r\n");
-        out.push_str(&"=".repeat(76));
+        out.push_str(&"=".repeat(70));
         out.push_str("\r\nNested levels:\r\n");
         let base = base_url.trim_end_matches('/');
         for (name, href) in subdirs {
@@ -899,7 +899,11 @@ async fn handle_ansi(
     {
         let trimmed = line.trim();
         let req_path = if trimmed.is_empty() { "/" } else { trimmed };
-        let (out, _, _, _) = render_ansi_route(&cfg, req_path, &base_url);
+        let (out, _, page_bg, page_fg) = render_ansi_route(&cfg, req_path, &base_url);
+        if page_bg.is_some() || page_fg.is_some() {
+            let osc = render::ansi::page_osc_colors(page_bg, page_fg);
+            writer.write_all(osc.as_bytes()).await?;
+        }
         writer.write_all(out.as_bytes()).await?;
         return writer.flush().await;
     }
@@ -911,30 +915,16 @@ async fn handle_ansi(
 
     loop {
         let (out, links, page_bg, page_fg) = render_ansi_route(&cfg, &current, &base_url);
-        let base_sgr = render::ansi::page_base_sgr(page_bg, page_fg);
-        let mut frame = if page_bg.is_some() {
-            format!("{base_sgr}\x1b[2J\x1b[H")
-        } else {
-            "\x1b[0m\x1b[2J\x1b[H".to_string()
-        };
+        let osc = render::ansi::page_osc_colors(page_bg, page_fg);
+        let mut frame = format!("{osc}\x1b[0m\x1b[2J\x1b[H");
         frame.push_str(&out);
         if let Some(msg) = status_msg.take() {
-            if page_bg.is_some() {
-                frame.push_str(&format!("{base_sgr}\x1b[K\r\n{base_sgr}\x1b[33m{msg}{base_sgr}\x1b[K\r\n"));
-            } else {
-                frame.push_str(&format!("\r\n\x1b[33m{msg}\x1b[0m\r\n"));
-            }
+            frame.push_str(&format!("\r\n\x1b[33m{msg}\x1b[0m\r\n"));
         }
         let max_n = links.len();
-        if page_bg.is_some() {
-            frame.push_str(&format!(
-                "{base_sgr}\x1b[K\r\n{base_sgr}\x1b[2m[{current}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit{base_sgr}\x1b[K\r\n{base_sgr}> "
-            ));
-        } else {
-            frame.push_str(&format!(
-                "\r\n\x1b[2m[{current}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m\r\n> "
-            ));
-        }
+        frame.push_str(&format!(
+            "\r\n\x1b[2m[{current}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m\r\n> "
+        ));
         writer.write_all(frame.as_bytes()).await?;
         writer.flush().await?;
 
@@ -945,7 +935,9 @@ async fn handle_ansi(
         }
         let cmd = line.trim();
         if cmd.eq_ignore_ascii_case("q") || cmd.eq_ignore_ascii_case("quit") {
-            writer.write_all(b"\x1b[0mBye.\r\n").await?;
+            writer
+                .write_all(format!("{}Bye.\r\n", render::ansi::reset_osc_colors()).as_bytes())
+                .await?;
             writer.flush().await?;
             break;
         } else if cmd.eq_ignore_ascii_case("b") || cmd.eq_ignore_ascii_case("back") {
