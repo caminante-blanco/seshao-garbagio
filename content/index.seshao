@@ -30,7 +30,7 @@ This line starts a new paragraph because a newline begins a new <p> in HTML.])
   ((* :heading-color (# 83a598)))
   ((custom-logic :theme-dark) (input)))])
   (ul
-    ((bold [Upstream dotfiles: ]) (text [the server loads literal ]) (literal [.seshao]) (text [ files from ]) (literal [content_root]) (text [ down to the document's directory (closer overrides farther). Direct requests to ]) (literal [/.seshao]) (text [ return 404.]))
+    ((bold [Upstream dotfiles: ]) (text [the server loads literal ]) (literal [.seshao]) (text [ files from ]) (literal [content_root]) (text [ down to the document's directory (closer overrides farther). Direct requests to ]) (literal [/.seshao]) (text [ return raw text, while other dotfiles remain hidden.]))
     ((bold [Targeted reset: ]) (literal [(clear-namespace)]) (text [ clears all user macros deeper in the current scope; ]) (literal [(clear-namespace :heading :italic)]) (text [ clears only the named binding(s).]))
     ((bold [Portability: ]) (text [run ]) (literal [seshao-garbagio --bake [config.toml] file.seshao]) (text [ to inline all upstream macros down to core built-in forms.]))))
 

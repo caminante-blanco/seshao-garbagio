@@ -1,4 +1,4 @@
-use crate::render_ansi_route;
+use crate::{SiteHandle, render_ansi_route};
 use russh::server::{
     Auth, ChannelOpenHandle, Config as SshConfig, Handler, Server as SshServer, Session,
     VerifiedPublicKey,
@@ -9,21 +9,29 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+const MAX_CHANNELS_PER_CLIENT: usize = 4;
+const MAX_INPUT_BUF_LEN: usize = 256;
 
 struct AnsiSessionState {
     current: String,
     history: Vec<String>,
     links: Vec<(usize, String, bool)>,
     input_buf: String,
+    _global_permit: OwnedSemaphorePermit,
+    _ssh_permit: OwnedSemaphorePermit,
 }
 
 impl AnsiSessionState {
-    fn new() -> Self {
+    fn new(global_permit: OwnedSemaphorePermit, ssh_permit: OwnedSemaphorePermit) -> Self {
         Self {
             current: "/".to_string(),
             history: Vec::new(),
             links: Vec::new(),
             input_buf: String::new(),
+            _global_permit: global_permit,
+            _ssh_permit: ssh_permit,
         }
     }
 }
@@ -31,7 +39,10 @@ impl AnsiSessionState {
 #[derive(Clone)]
 pub struct SeshaoSshServer {
     pub cfg: Arc<Config>,
+    pub site: SiteHandle,
     pub base_url: String,
+    pub global_sem: Arc<Semaphore>,
+    pub ssh_sem: Arc<Semaphore>,
 }
 
 impl SshServer for SeshaoSshServer {
@@ -40,7 +51,10 @@ impl SshServer for SeshaoSshServer {
     fn new_client(&mut self, _peer_addr: Option<SocketAddr>) -> Self::Handler {
         SeshaoSshHandler {
             cfg: Arc::clone(&self.cfg),
+            site: self.site.clone(),
             base_url: self.base_url.clone(),
+            global_sem: Arc::clone(&self.global_sem),
+            ssh_sem: Arc::clone(&self.ssh_sem),
             sessions: HashMap::new(),
         }
     }
@@ -48,7 +62,10 @@ impl SshServer for SeshaoSshServer {
 
 pub struct SeshaoSshHandler {
     cfg: Arc<Config>,
+    site: SiteHandle,
     base_url: String,
+    global_sem: Arc<Semaphore>,
+    ssh_sem: Arc<Semaphore>,
     sessions: HashMap<ChannelId, AnsiSessionState>,
 }
 
@@ -63,7 +80,7 @@ impl SeshaoSshHandler {
             return Ok(());
         };
         let (out, links, page_bg, page_fg) =
-            render_ansi_route(&self.cfg, &state.current, &self.base_url);
+            render_ansi_route(&self.cfg, &self.site, &state.current, &self.base_url);
         let max_n = links.len();
         state.links = links;
 
@@ -91,7 +108,10 @@ impl SeshaoSshHandler {
         let mut status: Option<String> = None;
 
         if cmd.eq_ignore_ascii_case("q") || cmd.eq_ignore_ascii_case("quit") {
-            let bye = format!("{}Bye.\r\n", seshao_garbagio::render::ansi::reset_osc_colors());
+            let bye = format!(
+                "{}Bye.\r\n",
+                seshao_garbagio::render::ansi::reset_osc_colors()
+            );
             session.data(channel, bye.into_bytes())?;
             session.close(channel)?;
             self.sessions.remove(&channel);
@@ -112,6 +132,9 @@ impl SeshaoSshHandler {
                 // re-render
             } else if cmd.starts_with('/') {
                 let prev = std::mem::replace(&mut state.current, cmd.to_string());
+                if state.history.len() > 64 {
+                    state.history.remove(0);
+                }
                 state.history.push(prev);
             } else if let Ok(idx) = cmd.parse::<usize>() {
                 if let Some((_, target, is_internal)) =
@@ -120,6 +143,9 @@ impl SeshaoSshHandler {
                     if *is_internal {
                         let target = target.clone();
                         let prev = std::mem::replace(&mut state.current, target);
+                        if state.history.len() > 64 {
+                            state.history.remove(0);
+                        }
                         state.history.push(prev);
                     } else {
                         status = Some(format!("External link (not fetched): {target}"));
@@ -162,7 +188,17 @@ impl Handler for SeshaoSshHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.sessions.insert(channel.id(), AnsiSessionState::new());
+        if self.sessions.len() >= MAX_CHANNELS_PER_CLIENT {
+            return Err(russh::Error::Disconnect);
+        }
+        let Ok(global_permit) = Arc::clone(&self.global_sem).try_acquire_owned() else {
+            return Err(russh::Error::Disconnect);
+        };
+        let Ok(ssh_permit) = Arc::clone(&self.ssh_sem).try_acquire_owned() else {
+            return Err(russh::Error::Disconnect);
+        };
+        self.sessions
+            .insert(channel.id(), AnsiSessionState::new(global_permit, ssh_permit));
         reply.accept().await;
         Ok(())
     }
@@ -210,16 +246,14 @@ impl Handler for SeshaoSshHandler {
                         ready_cmds.push(cmd);
                     }
                     0x03 => {
-                        // Ctrl-C
                         ready_cmds.push("q".to_string());
                     }
                     0x7f | 0x08 => {
-                        // Backspace
                         if state.input_buf.pop().is_some() {
                             echo.extend_from_slice(b"\x08 \x08");
                         }
                     }
-                    0x20..=0x7e => {
+                    0x20..=0x7e if state.input_buf.len() < MAX_INPUT_BUF_LEN => {
                         state.input_buf.push(b as char);
                         echo.push(b);
                     }
@@ -238,7 +272,13 @@ impl Handler for SeshaoSshHandler {
     }
 }
 
-pub async fn run_ssh(cfg: Arc<Config>, addr: SocketAddr, base_url: String) -> std::io::Result<()> {
+pub async fn run_ssh(
+    cfg: Arc<Config>,
+    site: SiteHandle,
+    addr: SocketAddr,
+    base_url: String,
+    global_sem: Arc<Semaphore>,
+) -> std::io::Result<()> {
     let Some(key_path) = &cfg.ssh_host_key else {
         eprintln!("ssh     disabled (set ssh_host_key in config)");
         return Ok(());
@@ -257,10 +297,17 @@ pub async fn run_ssh(cfg: Arc<Config>, addr: SocketAddr, base_url: String) -> st
     ssh_cfg.keys.push(key);
     let ssh_cfg = Arc::new(ssh_cfg);
 
+    let ssh_sem = Arc::new(Semaphore::new(cfg.max_ssh_connections));
     let listener = TcpListener::bind(addr).await?;
     println!("ssh     listening on ssh://{addr}");
 
-    let mut server = SeshaoSshServer { cfg, base_url };
+    let mut server = SeshaoSshServer {
+        cfg,
+        site,
+        base_url,
+        global_sem,
+        ssh_sem,
+    };
     let running = server.run_on_socket(ssh_cfg, &listener);
     running.await?;
     Ok(())

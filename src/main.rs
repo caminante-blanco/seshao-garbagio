@@ -1,23 +1,46 @@
 mod ssh;
 
-use seshao_garbagio::ast::Document;
-use seshao_garbagio::bake::bake_document;
-use seshao_garbagio::config::Config;
-use seshao_garbagio::eval::{eval_document_str, eval_document_str_with, load_upstream_env};
-use seshao_garbagio::render::{
-    self, extract_query_param, extract_with_param, list_directory_entries, mime_type_for,
-    percent_decode, resolve_literal_path, resolve_seshao_doc_path,
-};
 use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use seshao_garbagio::ast::Document;
+use seshao_garbagio::bake::bake_document;
+use seshao_garbagio::config::Config;
+use seshao_garbagio::eval::{eval_document_str, load_upstream_env};
+use seshao_garbagio::render::{self, extract_query_param, extract_with_param, percent_decode};
+use seshao_garbagio::site::{Site, StaticEntry, build_site, compute_fingerprint};
+use seshao_garbagio::telnet::{TelnetEvent, TelnetParser};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
+
+const MAX_REQUEST_LINE_BYTES: usize = 2048;
+const MAX_HTTP_HEADERS: usize = 32;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const INTERACTIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_TELNET_CMD_LEN: usize = 256;
+
+/// Handle to the current immutable virtual `Site` snapshot.
+pub type SiteHandle = Arc<RwLock<Arc<Site>>>;
+type TlsHandle = Arc<RwLock<Option<TlsAcceptor>>>;
+
+fn current_site(handle: &SiteHandle) -> Arc<Site> {
+    Arc::clone(&handle.read().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn current_tls(handle: &TlsHandle) -> Option<TlsAcceptor> {
+    handle.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 fn run_bake_cli(args: &[String]) -> Result<(), String> {
     let (content_root, doc_path) = match args {
@@ -25,7 +48,6 @@ fn run_bake_cli(args: &[String]) -> Result<(), String> {
             let doc = PathBuf::from(file)
                 .canonicalize()
                 .map_err(|e| format!("failed to open {file}: {e}"))?;
-            // Walk up while parent directories contain `.seshao`.
             let mut root = doc
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
@@ -47,19 +69,48 @@ fn run_bake_cli(args: &[String]) -> Result<(), String> {
             (cfg.content_root, doc)
         }
         _ => {
-            return Err(
-                "usage: seshao-garbagio --bake [config.toml] <file.seshao>".to_string(),
-            );
+            return Err("usage: seshao-garbagio --bake [config.toml] <file.seshao>".to_string());
         }
     };
 
     let env = load_upstream_env(&content_root, &doc_path)?;
     let src = fs::read_to_string(&doc_path)
         .map_err(|e| format!("failed to read {}: {e}", doc_path.display()))?;
-    let doc = eval_document_str(&src, env)
-        .map_err(|e| format!("in {}: {e}", doc_path.display()))?;
+    let doc = eval_document_str(&src, env).map_err(|e| format!("in {}: {e}", doc_path.display()))?;
     print!("{}", bake_document(&doc));
     Ok(())
+}
+
+fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAcceptor, String> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+        .map_err(|e| format!("failed to open cert {}: {e}", cert_path.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("failed to parse cert {}: {e}", cert_path.display()))?;
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .map_err(|e| format!("failed to load key {}: {e}", key_path.display()))?;
+    let tls_cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("TLS config error: {e}"))?;
+    Ok(TlsAcceptor::from(Arc::new(tls_cfg)))
+}
+
+fn format_base_url(cfg: &Config, scheme: &str, addr: SocketAddr, default_port: u16) -> String {
+    let host = cfg
+        .public_host
+        .clone()
+        .unwrap_or_else(|| addr.ip().to_string());
+    if addr.port() == default_port {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{}", addr.port())
+    }
+}
+
+fn public_host_for(cfg: &Config, addr: SocketAddr) -> String {
+    cfg.public_host
+        .clone()
+        .unwrap_or_else(|| addr.ip().to_string())
 }
 
 #[tokio::main]
@@ -88,63 +139,192 @@ async fn main() {
         }
     };
 
-    println!("content_root: {}", cfg.content_root.display());
+    let finger_base_url = cfg
+        .finger_socket
+        .map(|addr| format_base_url(&cfg, "finger", addr, 79))
+        .unwrap_or_else(|| {
+            let host = cfg.public_host.as_deref().unwrap_or("localhost");
+            format!("finger://{host}")
+        });
 
+    // Build initial immutable Site snapshot before opening listeners.
+    let initial_site = {
+        let c = Arc::clone(&cfg);
+        let fbu = finger_base_url.clone();
+        match tokio::task::spawn_blocking(move || build_site(&c, &fbu))
+            .await
+            .expect("site builder panicked")
+        {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                eprintln!("error building initial site: {e}");
+                std::process::exit(1);
+            }
+        }
+    };
+    println!(
+        "content_root: {} ({} docs, {} static files)",
+        cfg.content_root.display(),
+        initial_site.docs.len(),
+        initial_site.static_files.len()
+    );
+    let site_handle: SiteHandle = Arc::new(RwLock::new(initial_site));
+    let https_tls: TlsHandle = Arc::new(RwLock::new(None));
+    let gemini_tls: TlsHandle = Arc::new(RwLock::new(None));
+
+    // Preload TLS acceptors if configured.
+    if let (Some(_), Some(cert), Some(key)) = (&cfg.https_socket, &cfg.https_cert, &cfg.https_key) {
+        match load_tls_acceptor(cert, key) {
+            Ok(acc) => *https_tls.write().unwrap_or_else(|e| e.into_inner()) = Some(acc),
+            Err(e) => eprintln!("https   disabled ({e})"),
+        }
+    }
+    if let (Some(_), Some(cert), Some(key)) =
+        (&cfg.gemini_socket, &cfg.gemini_cert, &cfg.gemini_key)
+    {
+        match load_tls_acceptor(cert, key) {
+            Ok(acc) => *gemini_tls.write().unwrap_or_else(|e| e.into_inner()) = Some(acc),
+            Err(e) => eprintln!("gemini  disabled ({e})"),
+        }
+    }
+
+    // Background poller: zero-dep mtime/size fingerprint check every 1 s.
+    {
+        let c = Arc::clone(&cfg);
+        let sh = site_handle.clone();
+        let fbu = finger_base_url.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(POLL_INTERVAL);
+            loop {
+                interval.tick().await;
+                let root = c.content_root.clone();
+                let Ok(new_fp) =
+                    tokio::task::spawn_blocking(move || compute_fingerprint(&root)).await
+                else {
+                    continue;
+                };
+                if new_fp == current_site(&sh).fingerprint {
+                    continue;
+                }
+                rebuild_site(&c, &sh, &fbu).await;
+            }
+        });
+    }
+
+    // SIGHUP reloads Site snapshot AND TLS certificates (for Let's Encrypt renewals).
+    #[cfg(unix)]
+    {
+        let c = Arc::clone(&cfg);
+        let sh = site_handle.clone();
+        let fbu = finger_base_url.clone();
+        let h_tls = https_tls.clone();
+        let g_tls = gemini_tls.clone();
+        tokio::spawn(async move {
+            if let Ok(mut hup) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            {
+                while hup.recv().await.is_some() {
+                    eprintln!("SIGHUP received: reloading site and TLS certs");
+                    rebuild_site(&c, &sh, &fbu).await;
+                    if let (Some(cert), Some(key)) = (&c.https_cert, &c.https_key) {
+                        match load_tls_acceptor(cert, key) {
+                            Ok(acc) => *h_tls.write().unwrap_or_else(|e| e.into_inner()) = Some(acc),
+                            Err(e) => eprintln!("https cert reload failed (keeping old): {e}"),
+                        }
+                    }
+                    if let (Some(cert), Some(key)) = (&c.gemini_cert, &c.gemini_key) {
+                        match load_tls_acceptor(cert, key) {
+                            Ok(acc) => *g_tls.write().unwrap_or_else(|e| e.into_inner()) = Some(acc),
+                            Err(e) => eprintln!("gemini cert reload failed (keeping old): {e}"),
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let global_sem = Arc::new(Semaphore::new(cfg.max_connections));
     let mut handles = Vec::new();
 
     if let Some(addr) = cfg.http_socket {
         let c = Arc::clone(&cfg);
+        let sh = site_handle.clone();
+        let gs = Arc::clone(&global_sem);
         handles.push(tokio::spawn(async move {
-            if let Err(e) = run_http(c, addr).await {
+            if let Err(e) = run_http(c, sh, addr, gs).await {
                 eprintln!("http server error: {e}");
+            }
+        }));
+    }
+    if let Some(addr) = cfg.https_socket {
+        let c = Arc::clone(&cfg);
+        let sh = site_handle.clone();
+        let tls = https_tls.clone();
+        let gs = Arc::clone(&global_sem);
+        handles.push(tokio::spawn(async move {
+            if let Err(e) = run_https(c, sh, tls, addr, gs).await {
+                eprintln!("https server error: {e}");
             }
         }));
     }
     if let Some(addr) = cfg.gopher_socket {
         let c = Arc::clone(&cfg);
+        let sh = site_handle.clone();
+        let gs = Arc::clone(&global_sem);
         handles.push(tokio::spawn(async move {
-            if let Err(e) = run_gopher(c, addr).await {
+            if let Err(e) = run_gopher(c, sh, addr, gs).await {
                 eprintln!("gopher server error: {e}");
             }
         }));
     }
     if let Some(addr) = cfg.finger_socket {
         let c = Arc::clone(&cfg);
+        let sh = site_handle.clone();
+        let gs = Arc::clone(&global_sem);
         handles.push(tokio::spawn(async move {
-            if let Err(e) = run_finger(c, addr).await {
+            if let Err(e) = run_finger(c, sh, addr, gs).await {
                 eprintln!("finger server error: {e}");
             }
         }));
     }
     if let Some(addr) = cfg.spartan_socket {
         let c = Arc::clone(&cfg);
+        let sh = site_handle.clone();
+        let gs = Arc::clone(&global_sem);
         handles.push(tokio::spawn(async move {
-            if let Err(e) = run_spartan(c, addr).await {
+            if let Err(e) = run_spartan(c, sh, addr, gs).await {
                 eprintln!("spartan server error: {e}");
             }
         }));
     }
     if let Some(addr) = cfg.gemini_socket {
         let c = Arc::clone(&cfg);
+        let sh = site_handle.clone();
+        let tls = gemini_tls.clone();
+        let gs = Arc::clone(&global_sem);
         handles.push(tokio::spawn(async move {
-            if let Err(e) = run_gemini(c, addr).await {
+            if let Err(e) = run_gemini(c, sh, tls, addr, gs).await {
                 eprintln!("gemini server error: {e}");
             }
         }));
     }
     if let Some(addr) = cfg.ansi_socket {
         let c = Arc::clone(&cfg);
+        let sh = site_handle.clone();
+        let gs = Arc::clone(&global_sem);
         handles.push(tokio::spawn(async move {
-            if let Err(e) = run_ansi(c, addr).await {
+            if let Err(e) = run_ansi(c, sh, addr, gs).await {
                 eprintln!("ansi server error: {e}");
             }
         }));
     }
     if let Some(addr) = cfg.ssh_socket {
         let c = Arc::clone(&cfg);
+        let sh = site_handle.clone();
+        let gs = Arc::clone(&global_sem);
         handles.push(tokio::spawn(async move {
             let base_url = format_base_url(&c, "ansi", addr, 22);
-            if let Err(e) = ssh::run_ssh(c, addr, base_url).await {
+            if let Err(e) = ssh::run_ssh(c, sh, addr, base_url, gs).await {
                 eprintln!("ssh server error: {e}");
             }
         }));
@@ -160,11 +340,97 @@ async fn main() {
     }
 }
 
-fn load_and_eval_seshao(cfg: &Config, path: &Path, with: Option<&str>) -> Result<Document, String> {
-    let env = load_upstream_env(&cfg.content_root, path)?;
-    let src = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    eval_document_str_with(&src, env, with).map_err(|e| format!("in {}: {e}", path.display()))
+async fn rebuild_site(cfg: &Arc<Config>, handle: &SiteHandle, finger_base_url: &str) {
+    let c = Arc::clone(cfg);
+    let fbu = finger_base_url.to_string();
+    match tokio::task::spawn_blocking(move || build_site(&c, &fbu)).await {
+        Ok(Ok(new_site)) => {
+            *handle.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(new_site);
+            eprintln!("site reloaded");
+        }
+        Ok(Err(e)) => {
+            eprintln!("site reload failed (keeping previous snapshot): {e}");
+        }
+        Err(e) => {
+            eprintln!("site reload task panicked (keeping previous snapshot): {e}");
+        }
+    }
+}
+
+/// Bounded line reader: enforces both timeout and byte cap so slowloris/giant lines fail fast.
+async fn read_line_limited<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+) -> Result<Option<String>, LineReadError> {
+    let mut out = Vec::new();
+    let res = tokio::time::timeout(READ_TIMEOUT, async {
+        loop {
+            let buf = reader.fill_buf().await.map_err(|_| LineReadError::Io)?;
+            if buf.is_empty() {
+                if out.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let take = pos + 1;
+                if out.len() + take > max_bytes {
+                    return Err(LineReadError::TooLong);
+                }
+                out.extend_from_slice(&buf[..take]);
+                reader.consume(take);
+                break;
+            } else {
+                let len = buf.len();
+                if out.len() + len > max_bytes {
+                    return Err(LineReadError::TooLong);
+                }
+                out.extend_from_slice(buf);
+                reader.consume(len);
+            }
+        }
+        Ok(Some(String::from_utf8_lossy(&out).to_string()))
+    })
+    .await;
+    match res {
+        Ok(inner) => inner,
+        Err(_) => Err(LineReadError::Timeout),
+    }
+}
+
+enum LineReadError {
+    Timeout,
+    TooLong,
+    Io,
+}
+
+async fn write_all_timed<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(bytes))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))??;
+    tokio::time::timeout(WRITE_TIMEOUT, writer.flush())
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "flush timed out"))?
+}
+
+async fn stream_file_timed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    path: &Path,
+) -> std::io::Result<()> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(&buf[..n]))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))??;
+    }
+    tokio::time::timeout(WRITE_TIMEOUT, writer.flush())
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "flush timed out"))?
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,13 +444,25 @@ enum SeshaoFormat {
 }
 
 enum ResolvedTarget {
-    Seshao { path: PathBuf, format: SeshaoFormat },
-    Dir(PathBuf),
-    Static(PathBuf),
+    Doc {
+        doc: Arc<Document>,
+        format: SeshaoFormat,
+    },
+    UnknownWrapper,
+    Dir {
+        key: String,
+        entries: Vec<(String, String, bool)>,
+    },
+    Static(StaticEntry),
     NotFound,
 }
 
-fn resolve_target(cfg: &Config, req_path: &str) -> ResolvedTarget {
+fn resolve_target(
+    cfg: &Config,
+    site: &Site,
+    req_path: &str,
+    with_wrapper: Option<&str>,
+) -> ResolvedTarget {
     let decoded = percent_decode(req_path);
     let clean_path = decoded
         .split('?')
@@ -211,35 +489,64 @@ fn resolve_target(cfg: &Config, req_path: &str) -> ResolvedTarget {
         } else {
             (rest, SeshaoFormat::Native)
         };
-        let Some(path) = resolve_seshao_doc_path(&cfg.content_root, stem) else {
-            return ResolvedTarget::NotFound;
-        };
-        return match format {
-            SeshaoFormat::Raw => ResolvedTarget::Static(path),
-            other => ResolvedTarget::Seshao {
-                path,
-                format: other,
-            },
-        };
-    }
-
-    // Strict literal filesystem lookup (`:-uri`). Bare `/coolbeanz` and missing `/foo.txt` 404.
-    let Some(path) = resolve_literal_path(&cfg.content_root, &decoded) else {
-        return ResolvedTarget::NotFound;
-    };
-    if path.is_dir() {
-        let index = path.join("index.seshao");
-        if index.is_file() {
-            return ResolvedTarget::Seshao {
-                path: index,
-                format: SeshaoFormat::Native,
+        if format == SeshaoFormat::Raw {
+            let key = if stem.is_empty() || stem == "/" {
+                "/index.seshao".to_string()
+            } else {
+                let s = if stem.starts_with('/') {
+                    stem.to_string()
+                } else {
+                    format!("/{stem}")
+                };
+                format!("{s}.seshao")
+            };
+            return match site.get_static(&key) {
+                Some(entry) => ResolvedTarget::Static(entry.clone()),
+                None => ResolvedTarget::NotFound,
             };
         }
-        return ResolvedTarget::Dir(path);
+        let Some(cached) = site.get_doc_by_stem(stem) else {
+            return ResolvedTarget::NotFound;
+        };
+        return match cached.get(with_wrapper) {
+            Some(doc) => ResolvedTarget::Doc { doc, format },
+            None => ResolvedTarget::UnknownWrapper,
+        };
     }
-    ResolvedTarget::Static(path)
+
+    // Strict literal lookup in virtual site map (`:-uri`). User input never touches `std::fs`.
+    if let Some(entry) = site.get_static(clean_path) {
+        return ResolvedTarget::Static(entry.clone());
+    }
+    let dir_key = Site::normalize_dir_key(clean_path);
+    if let Some(entries) = site.dirs.get(&dir_key) {
+        let index_stem = if dir_key.is_empty() {
+            "/index".to_string()
+        } else {
+            format!("{dir_key}/index")
+        };
+        if let Some(cached) = site.docs.get(&index_stem) {
+            return match cached.get(with_wrapper) {
+                Some(doc) => ResolvedTarget::Doc {
+                    doc,
+                    format: SeshaoFormat::Native,
+                },
+                None => ResolvedTarget::UnknownWrapper,
+            };
+        }
+        return ResolvedTarget::Dir {
+            key: if dir_key.is_empty() {
+                "/".to_string()
+            } else {
+                format!("{dir_key}/")
+            },
+            entries: entries.clone(),
+        };
+    }
+    ResolvedTarget::NotFound
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_with_format(
     cfg: &Config,
     doc: &Document,
@@ -252,7 +559,7 @@ fn render_with_format(
 ) -> (&'static str, Vec<u8>) {
     let effective = match format {
         SeshaoFormat::Native => match native_protocol {
-            "http" => SeshaoFormat::Html,
+            "http" | "https" => SeshaoFormat::Html,
             "gopher" => SeshaoFormat::Gopher,
             "gemini" | "spartan" => SeshaoFormat::Gmi,
             "finger" => SeshaoFormat::Txt,
@@ -280,297 +587,339 @@ fn render_with_format(
             "text/plain; charset=utf-8",
             render::gopher::render_document(doc, cfg, host, port, self_selector).into_bytes(),
         ),
-        SeshaoFormat::Native | SeshaoFormat::Raw => {
-            ("text/plain; charset=utf-8", Vec::new())
-        }
+        SeshaoFormat::Native | SeshaoFormat::Raw => ("text/plain; charset=utf-8", Vec::new()),
     }
 }
 
 // ---------------------------------------------------------------------------
-// HTTP (HTML)
+// HTTP & HTTPS (both served natively; no redirects)
 // ---------------------------------------------------------------------------
 
-async fn run_http(cfg: Arc<Config>, addr: SocketAddr) -> std::io::Result<()> {
+async fn run_http(
+    cfg: Arc<Config>,
+    site: SiteHandle,
+    addr: SocketAddr,
+    global_sem: Arc<Semaphore>,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
+    let proto_sem = Arc::new(Semaphore::new(cfg.max_http_connections));
+    let host = public_host_for(&cfg, addr);
+    let port = addr.port();
+    let base_url = format_base_url(&cfg, "http", addr, 80);
     println!("http    listening on http://{addr}");
     loop {
         let (stream, _) = listener.accept().await?;
+        let (Ok(gp), Ok(pp)) = (
+            Arc::clone(&global_sem).try_acquire_owned(),
+            Arc::clone(&proto_sem).try_acquire_owned(),
+        ) else {
+            drop(stream);
+            continue;
+        };
         let c = Arc::clone(&cfg);
+        let sh = site.clone();
+        let h = host.clone();
+        let bu = base_url.clone();
         tokio::spawn(async move {
-            let _ = handle_http(stream, c).await;
+            let _permits = (gp, pp);
+            let _ = handle_http_stream(stream, c, sh, "http", &h, port, &bu).await;
         });
     }
 }
 
-async fn handle_http(stream: TcpStream, cfg: Arc<Config>) -> std::io::Result<()> {
-    let (reader, mut writer) = stream.into_split();
-    let mut buf = BufReader::new(reader);
-    let mut request_line = String::new();
-    if buf.read_line(&mut request_line).await? == 0 {
+async fn run_https(
+    cfg: Arc<Config>,
+    site: SiteHandle,
+    tls_handle: TlsHandle,
+    addr: SocketAddr,
+    global_sem: Arc<Semaphore>,
+) -> std::io::Result<()> {
+    if current_tls(&tls_handle).is_none() {
         return Ok(());
     }
-    // Drain request headers.
-    let mut header = String::new();
+    let listener = TcpListener::bind(addr).await?;
+    let proto_sem = Arc::new(Semaphore::new(cfg.max_http_connections));
+    let host = public_host_for(&cfg, addr);
+    let port = addr.port();
+    let base_url = format_base_url(&cfg, "https", addr, 443);
+    println!("https   listening on https://{addr}");
     loop {
-        header.clear();
-        if buf.read_line(&mut header).await? == 0 || header == "\r\n" || header == "\n" {
-            break;
+        let (stream, _) = listener.accept().await?;
+        let Some(acc) = current_tls(&tls_handle) else {
+            drop(stream);
+            continue;
+        };
+        let (Ok(gp), Ok(pp)) = (
+            Arc::clone(&global_sem).try_acquire_owned(),
+            Arc::clone(&proto_sem).try_acquire_owned(),
+        ) else {
+            drop(stream);
+            continue;
+        };
+        let c = Arc::clone(&cfg);
+        let sh = site.clone();
+        let h = host.clone();
+        let bu = base_url.clone();
+        tokio::spawn(async move {
+            let _permits = (gp, pp);
+            if let Ok(Ok(tls)) =
+                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(stream)).await
+            {
+                let _ = handle_http_stream(tls, c, sh, "https", &h, port, &bu).await;
+            }
+        });
+    }
+}
+
+async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    cfg: Arc<Config>,
+    site_handle: SiteHandle,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    base_url: &str,
+) -> std::io::Result<()> {
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut buf = BufReader::new(reader);
+    let request_line = match read_line_limited(&mut buf, MAX_REQUEST_LINE_BYTES).await {
+        Ok(Some(l)) => l,
+        Ok(None) => return Ok(()),
+        Err(LineReadError::TooLong) => {
+            let body = render::html::render_error(414, "URI Too Long");
+            return write_http(&mut writer, 414, "URI Too Long", "text/html; charset=utf-8", body.as_bytes(), false).await;
+        }
+        Err(_) => return Ok(()),
+    };
+
+    // Drain bounded headers (ignore request bodies; strictly read-only).
+    let mut total_header_bytes = 0usize;
+    let mut header_count = 0usize;
+    loop {
+        match read_line_limited(&mut buf, MAX_HTTP_HEADER_BYTES).await {
+            Ok(Some(h)) => {
+                if h == "\r\n" || h == "\n" {
+                    break;
+                }
+                total_header_bytes += h.len();
+                header_count += 1;
+                if header_count > MAX_HTTP_HEADERS || total_header_bytes > MAX_HTTP_HEADER_BYTES {
+                    let body = render::html::render_error(431, "Request Header Fields Too Large");
+                    return write_http(&mut writer, 431, "Request Header Fields Too Large", "text/html; charset=utf-8", body.as_bytes(), false).await;
+                }
+            }
+            _ => return Ok(()),
         }
     }
 
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
-        return write_http(&mut writer, 400, "Bad Request", "text/html; charset=utf-8", render::html::render_error(400, "Bad Request").as_bytes()).await;
+        let body = render::html::render_error(400, "Bad Request");
+        return write_http(&mut writer, 400, "Bad Request", "text/html; charset=utf-8", body.as_bytes(), false).await;
     }
     let method = parts[0];
     if method != "GET" && method != "HEAD" {
-        return write_http(&mut writer, 405, "Method Not Allowed", "text/html; charset=utf-8", render::html::render_error(405, "Method Not Allowed").as_bytes()).await;
+        let body = render::html::render_error(405, "Method Not Allowed");
+        return write_http(&mut writer, 405, "Method Not Allowed", "text/html; charset=utf-8", body.as_bytes(), false).await;
     }
-
+    let is_head = method == "HEAD";
     let req_path = parts[1];
     let with_wrapper = extract_with_param(req_path);
-    let base_url = format!(
-        "http://{}",
-        cfg.public_host
-            .as_deref()
-            .unwrap_or("127.0.0.1:8080")
-    );
-    match resolve_target(&cfg, req_path) {
-        ResolvedTarget::Seshao { path, format } => {
-            match load_and_eval_seshao(&cfg, &path, with_wrapper.as_deref()) {
-                Ok(doc) => {
-                    let (ct, body) = render_with_format(
-                        &cfg, &doc, format, "http", "127.0.0.1", 8080, req_path, &base_url,
-                    );
-                    write_http(&mut writer, 200, "OK", ct, &body).await
-                }
-                Err(e) => {
-                    let body = render::html::render_error(500, &e);
-                    write_http(
-                        &mut writer,
-                        500,
-                        "Internal Server Error",
-                        "text/html; charset=utf-8",
-                        body.as_bytes(),
-                    )
-                    .await
-                }
-            }
+    let site = current_site(&site_handle);
+
+    match resolve_target(&cfg, &site, req_path, with_wrapper.as_deref()) {
+        ResolvedTarget::Doc { doc, format } => {
+            let (ct, body) = render_with_format(&cfg, &doc, format, scheme, host, port, req_path, base_url);
+            write_http(&mut writer, 200, "OK", ct, &body, is_head).await
         }
-        ResolvedTarget::Dir(dir) => {
-            let entries = list_directory_entries(&dir, &cfg.content_root);
-            let title = format!("Index of {req_path}");
+        ResolvedTarget::UnknownWrapper => {
+            let body = render::html::render_error(404, "Not Found");
+            write_http(&mut writer, 404, "Not Found", "text/html; charset=utf-8", body.as_bytes(), is_head).await
+        }
+        ResolvedTarget::Dir { key, entries } => {
+            let title = format!("Index of {key}");
             let html = render::html::render_directory(&cfg, &title, &entries);
-            write_http(&mut writer, 200, "OK", "text/html; charset=utf-8", html.as_bytes()).await
+            write_http(&mut writer, 200, "OK", "text/html; charset=utf-8", html.as_bytes(), is_head).await
         }
-        ResolvedTarget::Static(path) => match fs::read(&path) {
-            Ok(bytes) => {
-                write_http(&mut writer, 200, "OK", mime_type_for(&path), &bytes).await
+        ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes }) => {
+            write_http(&mut writer, 200, "OK", mime, &bytes, is_head).await
+        }
+        ResolvedTarget::Static(StaticEntry::OnDisk { mime, len, path }) => {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+            );
+            write_all_timed(&mut writer, head.as_bytes()).await?;
+            if is_head {
+                Ok(())
+            } else {
+                stream_file_timed(&mut writer, &path).await
             }
-            Err(_) => {
-                let body = render::html::render_error(404, "Not Found");
-                write_http(&mut writer, 404, "Not Found", "text/html; charset=utf-8", body.as_bytes()).await
-            }
-        },
+        }
         ResolvedTarget::NotFound => {
             let body = render::html::render_error(404, "Not Found");
-            write_http(&mut writer, 404, "Not Found", "text/html; charset=utf-8", body.as_bytes()).await
+            write_http(&mut writer, 404, "Not Found", "text/html; charset=utf-8", body.as_bytes(), is_head).await
         }
     }
 }
 
-async fn write_http<W: AsyncWriteExt + Unpin>(
+async fn write_http<W: AsyncWrite + Unpin>(
     writer: &mut W,
     code: u16,
     reason: &str,
     content_type: &str,
     body: &[u8],
+    is_head: bool,
 ) -> std::io::Result<()> {
     let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    writer.write_all(head.as_bytes()).await?;
-    writer.write_all(body).await?;
-    writer.flush().await
+    write_all_timed(writer, head.as_bytes()).await?;
+    if !is_head {
+        write_all_timed(writer, body).await?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Gopher (RFC 1436)
 // ---------------------------------------------------------------------------
 
-async fn run_gopher(cfg: Arc<Config>, addr: SocketAddr) -> std::io::Result<()> {
+async fn run_gopher(
+    cfg: Arc<Config>,
+    site: SiteHandle,
+    addr: SocketAddr,
+    global_sem: Arc<Semaphore>,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
+    let proto_sem = Arc::new(Semaphore::new(cfg.max_other_connections));
+    let host = public_host_for(&cfg, addr);
+    let port = addr.port();
+    let base_url = format_base_url(&cfg, "gopher", addr, 70);
     println!("gopher  listening on gopher://{addr}");
     loop {
         let (stream, _) = listener.accept().await?;
+        let (Ok(gp), Ok(pp)) = (
+            Arc::clone(&global_sem).try_acquire_owned(),
+            Arc::clone(&proto_sem).try_acquire_owned(),
+        ) else {
+            drop(stream);
+            continue;
+        };
         let c = Arc::clone(&cfg);
-        let host = cfg
-            .public_host
-            .clone()
-            .unwrap_or_else(|| addr.ip().to_string());
-        let port = addr.port();
-        let base_url = format_base_url(&cfg, "gopher", addr, 70);
+        let sh = site.clone();
+        let h = host.clone();
+        let bu = base_url.clone();
         tokio::spawn(async move {
-            let _ = handle_gopher(stream, c, host, port, base_url).await;
+            let _permits = (gp, pp);
+            let _ = handle_gopher(stream, c, sh, h, port, bu).await;
         });
-    }
-}
-
-fn format_base_url(cfg: &Config, scheme: &str, addr: SocketAddr, default_port: u16) -> String {
-    let host = cfg
-        .public_host
-        .clone()
-        .unwrap_or_else(|| addr.ip().to_string());
-    if addr.port() == default_port {
-        format!("{scheme}://{host}")
-    } else {
-        format!("{scheme}://{host}:{}", addr.port())
     }
 }
 
 async fn handle_gopher(
     stream: TcpStream,
     cfg: Arc<Config>,
+    site_handle: SiteHandle,
     host: String,
     port: u16,
     base_url: String,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut buf = BufReader::new(reader);
-    let mut selector = String::new();
-    let _ = buf.read_line(&mut selector).await?;
+    let selector = match read_line_limited(&mut buf, MAX_REQUEST_LINE_BYTES).await {
+        Ok(Some(l)) => l,
+        Ok(None) => "/".to_string(),
+        Err(_) => {
+            let err = render::gopher::render_error("Bad request", &host, port);
+            return write_all_timed(&mut writer, err.as_bytes()).await;
+        }
+    };
     let selector = selector.trim_end_matches(['\r', '\n']).trim();
     let selector = if selector.is_empty() { "/" } else { selector };
     let with_wrapper = extract_with_param(selector);
     let wants_txt_query = extract_query_param(selector, "format").as_deref() == Some("txt");
+    let site = current_site(&site_handle);
 
-    let payload = match resolve_target(&cfg, selector) {
-        ResolvedTarget::Seshao { path, format } => {
-            match load_and_eval_seshao(&cfg, &path, with_wrapper.as_deref()) {
-                Ok(doc) => {
-                    let eff = if wants_txt_query {
-                        SeshaoFormat::Txt
-                    } else {
-                        format
-                    };
-                    render_with_format(&cfg, &doc, eff, "gopher", &host, port, selector, &base_url).1
-                }
-                Err(e) => render::gopher::render_error(&e, &host, port).into_bytes(),
-            }
+    match resolve_target(&cfg, &site, selector, with_wrapper.as_deref()) {
+        ResolvedTarget::Doc { doc, format } => {
+            let eff = if wants_txt_query {
+                SeshaoFormat::Txt
+            } else {
+                format
+            };
+            let body =
+                render_with_format(&cfg, &doc, eff, "gopher", &host, port, selector, &base_url).1;
+            write_all_timed(&mut writer, &body).await
         }
-        ResolvedTarget::Dir(dir) => {
-            let entries = list_directory_entries(&dir, &cfg.content_root);
-            render::gopher::render_directory(&cfg, &entries, &host, port).into_bytes()
+        ResolvedTarget::Dir { entries, .. } => {
+            let body = render::gopher::render_directory(&cfg, &entries, &host, port);
+            write_all_timed(&mut writer, body.as_bytes()).await
         }
-        ResolvedTarget::Static(path) => fs::read(&path).unwrap_or_else(|_| {
-            render::gopher::render_error("Not found", &host, port).into_bytes()
-        }),
-        ResolvedTarget::NotFound => render::gopher::render_error("Not found", &host, port).into_bytes(),
-    };
-
-    writer.write_all(&payload).await?;
-    writer.flush().await
+        ResolvedTarget::Static(StaticEntry::InMemory { bytes, .. }) => {
+            write_all_timed(&mut writer, &bytes).await
+        }
+        ResolvedTarget::Static(StaticEntry::OnDisk { path, .. }) => {
+            stream_file_timed(&mut writer, &path).await
+        }
+        ResolvedTarget::UnknownWrapper | ResolvedTarget::NotFound => {
+            let err = render::gopher::render_error("Not found", &host, port);
+            write_all_timed(&mut writer, err.as_bytes()).await
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Finger (RFC 1288)
 // ---------------------------------------------------------------------------
 
-async fn run_finger(cfg: Arc<Config>, addr: SocketAddr) -> std::io::Result<()> {
+async fn run_finger(
+    cfg: Arc<Config>,
+    site: SiteHandle,
+    addr: SocketAddr,
+    global_sem: Arc<Semaphore>,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
+    let proto_sem = Arc::new(Semaphore::new(cfg.max_other_connections));
+    let host = public_host_for(&cfg, addr);
+    let port = addr.port();
+    let base_url = format_base_url(&cfg, "finger", addr, 79);
     println!("finger  listening on finger://{addr}");
     loop {
         let (stream, _) = listener.accept().await?;
+        let (Ok(gp), Ok(pp)) = (
+            Arc::clone(&global_sem).try_acquire_owned(),
+            Arc::clone(&proto_sem).try_acquire_owned(),
+        ) else {
+            drop(stream);
+            continue;
+        };
         let c = Arc::clone(&cfg);
-        let base_url = format_base_url(&cfg, "finger", addr, 79);
+        let sh = site.clone();
+        let h = host.clone();
+        let bu = base_url.clone();
         tokio::spawn(async move {
-            let _ = handle_finger(stream, c, base_url).await;
+            let _permits = (gp, pp);
+            let _ = handle_finger(stream, c, sh, h, port, bu).await;
         });
     }
-}
-
-fn render_finger_level(
-    cfg: &Config,
-    dir: &Path,
-    req_path: &str,
-    with: Option<&str>,
-    base_url: &str,
-) -> String {
-    let mut posts: Vec<(String, String, Document)> = Vec::new();
-    let mut subdirs: Vec<(String, String)> = Vec::new();
-
-    if let Ok(rd) = fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') {
-                continue;
-            }
-            if path.is_dir() {
-                if let Ok(rel) = path.strip_prefix(&cfg.content_root) {
-                    let rel_str = rel.to_string_lossy().replace('\\', "/");
-                    subdirs.push((name, format!("/{rel_str}/")));
-                }
-            } else if path.extension().and_then(|e| e.to_str()) == Some("seshao")
-                && let Ok(doc) = load_and_eval_seshao(cfg, &path, with)
-            {
-                let date = doc
-                    .metadata
-                    .get("created-at")
-                    .map(|v| v.as_str_lossy())
-                    .unwrap_or_default();
-                posts.push((date, name, doc));
-            }
-        }
-    }
-
-    // Reverse chronological order (newest created-at first), tie-break by filename.
-    posts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut out = String::new();
-    let level_label = if req_path.is_empty() { "/" } else { req_path };
-    out.push_str(&format!("SESHAO Finger — {level_label} (newest first)\r\n"));
-    out.push_str(&"=".repeat(70));
-    out.push_str("\r\n\r\n");
-
-    for (idx, (_, name, doc)) in posts.iter().enumerate() {
-        if idx > 0 {
-            out.push_str("\r\n");
-            out.push_str(&"=".repeat(70));
-            out.push_str("\r\n\r\n");
-        }
-        out.push_str(&format!("[file: {name}]\r\n"));
-        out.push_str(&render::finger::render_document(doc, cfg, "finger", base_url));
-    }
-
-    if !subdirs.is_empty() {
-        out.push_str("\r\n");
-        out.push_str(&"=".repeat(70));
-        out.push_str("\r\nNested levels:\r\n");
-        let base = base_url.trim_end_matches('/');
-        for (name, href) in subdirs {
-            out.push_str(&format!("  {name}/ -> {base}{href}\r\n"));
-        }
-    }
-
-    if posts.is_empty() && out.lines().count() <= 2 {
-        out.push_str("No .seshao posts at this level.\r\n");
-    }
-
-    out
 }
 
 async fn handle_finger(
     stream: TcpStream,
     cfg: Arc<Config>,
+    site_handle: SiteHandle,
+    host: String,
+    port: u16,
     base_url: String,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut buf = BufReader::new(reader);
-    let mut query = String::new();
-    let _ = buf.read_line(&mut query).await?;
+    let query = match read_line_limited(&mut buf, MAX_REQUEST_LINE_BYTES).await {
+        Ok(Some(l)) => l,
+        Ok(None) => String::new(),
+        Err(_) => return write_all_timed(&mut writer, b"Bad request.\r\n").await,
+    };
     let trimmed = query.trim();
     let cleaned = trimmed.strip_prefix("/W").map(str::trim).unwrap_or(trimmed);
     let target_path = if cleaned.is_empty() {
@@ -579,163 +928,183 @@ async fn handle_finger(
         format!("/{}", cleaned.trim_start_matches('/'))
     };
     let with_wrapper = extract_with_param(&target_path);
+    let decoded = percent_decode(&target_path);
+    let clean_path = decoded
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("");
+    let site = current_site(&site_handle);
 
     // Server rendering choice (not part of the spec): for directory levels in Finger,
-    // linearize all `.seshao` posts at that level in reverse chronological order with
-    // links to nested subdirectories.
-    let decoded = percent_decode(&target_path);
-    let maybe_dir = resolve_literal_path(&cfg.content_root, &decoded).filter(|p| p.is_dir());
-    let text = if let Some(dir) = maybe_dir {
-        render_finger_level(&cfg, &dir, &decoded, with_wrapper.as_deref(), &base_url)
-    } else {
-        match resolve_target(&cfg, &target_path) {
-            ResolvedTarget::Seshao { path, format } => {
-                match load_and_eval_seshao(&cfg, &path, with_wrapper.as_deref()) {
-                    Ok(doc) => {
-                        let (_, body) = render_with_format(
-                            &cfg,
-                            &doc,
-                            format,
-                            "finger",
-                            "127.0.0.1",
-                            7979,
-                            &target_path,
-                            &base_url,
-                        );
-                        String::from_utf8_lossy(&body).to_string()
-                    }
-                    Err(e) => format!("Error: {e}\r\n"),
-                }
-            }
-            ResolvedTarget::Dir(dir) => {
-                render_finger_level(&cfg, &dir, &decoded, with_wrapper.as_deref(), &base_url)
-            }
-            ResolvedTarget::Static(path) => {
-                let raw = fs::read_to_string(&path).unwrap_or_else(|_| "Not found\n".to_string());
-                raw.replace('\n', "\r\n")
-            }
-            ResolvedTarget::NotFound => "User/document not found.\r\n".to_string(),
-        }
-    };
+    // serve the pre-rendered reverse-chronological listing from `site.finger_levels`.
+    let dir_key = Site::normalize_dir_key(clean_path);
+    if with_wrapper.is_none()
+        && let Some(level) = site.finger_levels.get(&dir_key)
+    {
+        return write_all_timed(&mut writer, level.as_bytes()).await;
+    }
 
-    writer.write_all(text.as_bytes()).await?;
-    writer.flush().await
+    match resolve_target(&cfg, &site, &target_path, with_wrapper.as_deref()) {
+        ResolvedTarget::Doc { doc, format } => {
+            let body =
+                render_with_format(&cfg, &doc, format, "finger", &host, port, &target_path, &base_url).1;
+            write_all_timed(&mut writer, &body).await
+        }
+        ResolvedTarget::Dir { .. } => {
+            if let Some(level) = site.finger_levels.get(&dir_key) {
+                write_all_timed(&mut writer, level.as_bytes()).await
+            } else {
+                write_all_timed(&mut writer, b"User/document not found.\r\n").await
+            }
+        }
+        ResolvedTarget::Static(StaticEntry::InMemory { bytes, .. }) => {
+            let text = String::from_utf8_lossy(&bytes).replace('\n', "\r\n");
+            write_all_timed(&mut writer, text.as_bytes()).await
+        }
+        ResolvedTarget::Static(StaticEntry::OnDisk { path, .. }) => {
+            stream_file_timed(&mut writer, &path).await
+        }
+        ResolvedTarget::UnknownWrapper | ResolvedTarget::NotFound => {
+            write_all_timed(&mut writer, b"User/document not found.\r\n").await
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Spartan
 // ---------------------------------------------------------------------------
 
-async fn run_spartan(cfg: Arc<Config>, addr: SocketAddr) -> std::io::Result<()> {
+async fn run_spartan(
+    cfg: Arc<Config>,
+    site: SiteHandle,
+    addr: SocketAddr,
+    global_sem: Arc<Semaphore>,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
+    let proto_sem = Arc::new(Semaphore::new(cfg.max_other_connections));
+    let host = public_host_for(&cfg, addr);
+    let port = addr.port();
+    let base_url = format_base_url(&cfg, "spartan", addr, 300);
     println!("spartan listening on spartan://{addr}");
     loop {
         let (stream, _) = listener.accept().await?;
+        let (Ok(gp), Ok(pp)) = (
+            Arc::clone(&global_sem).try_acquire_owned(),
+            Arc::clone(&proto_sem).try_acquire_owned(),
+        ) else {
+            drop(stream);
+            continue;
+        };
         let c = Arc::clone(&cfg);
+        let sh = site.clone();
+        let h = host.clone();
+        let bu = base_url.clone();
         tokio::spawn(async move {
-            let _ = handle_spartan(stream, c).await;
+            let _permits = (gp, pp);
+            let _ = handle_spartan(stream, c, sh, h, port, bu).await;
         });
     }
 }
 
-async fn handle_spartan(stream: TcpStream, cfg: Arc<Config>) -> std::io::Result<()> {
+async fn handle_spartan(
+    stream: TcpStream,
+    cfg: Arc<Config>,
+    site_handle: SiteHandle,
+    host: String,
+    port: u16,
+    base_url: String,
+) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut buf = BufReader::new(reader);
-    let mut line = String::new();
-    if buf.read_line(&mut line).await? == 0 {
-        return Ok(());
-    }
+    let line = match read_line_limited(&mut buf, MAX_REQUEST_LINE_BYTES).await {
+        Ok(Some(l)) => l,
+        Ok(None) => return Ok(()),
+        Err(_) => return write_all_timed(&mut writer, b"4 Bad request\r\n").await,
+    };
     let parts: Vec<&str> = line.trim_end_matches(['\r', '\n']).split(' ').collect();
     if parts.len() != 3 {
-        writer.write_all(b"4 Bad request\r\n").await?;
-        return writer.flush().await;
+        return write_all_timed(&mut writer, b"4 Bad request\r\n").await;
+    }
+    // Read-only server: reject non-zero upload content length.
+    if parts[2].parse::<u64>().unwrap_or(1) != 0 {
+        return write_all_timed(&mut writer, b"4 Bad request\r\n").await;
     }
     let req_path = parts[1];
     let with_wrapper = extract_with_param(req_path);
-    match resolve_target(&cfg, req_path) {
-        ResolvedTarget::Seshao { path, format } => {
-            match load_and_eval_seshao(&cfg, &path, with_wrapper.as_deref()) {
-                Ok(doc) => {
-                    let (ct, body) = render_with_format(
-                        &cfg,
-                        &doc,
-                        format,
-                        "spartan",
-                        "127.0.0.1",
-                        3000,
-                        req_path,
-                        "spartan://127.0.0.1:3000",
-                    );
-                    writer.write_all(format!("2 {ct}\r\n").as_bytes()).await?;
-                    writer.write_all(&body).await?;
-                }
-                Err(e) => {
-                    writer.write_all(format!("5 {e}\r\n").as_bytes()).await?;
-                }
-            }
+    let site = current_site(&site_handle);
+
+    match resolve_target(&cfg, &site, req_path, with_wrapper.as_deref()) {
+        ResolvedTarget::Doc { doc, format } => {
+            let (ct, body) =
+                render_with_format(&cfg, &doc, format, "spartan", &host, port, req_path, &base_url);
+            write_all_timed(&mut writer, format!("2 {ct}\r\n").as_bytes()).await?;
+            write_all_timed(&mut writer, &body).await
         }
-        ResolvedTarget::Dir(dir) => {
-            let entries = list_directory_entries(&dir, &cfg.content_root);
-            let body =
-                render::spartan::render_directory(&cfg, &format!("Index of {req_path}"), &entries);
-            writer
-                .write_all(b"2 text/gemini; charset=utf-8\r\n")
-                .await?;
-            writer.write_all(body.as_bytes()).await?;
+        ResolvedTarget::Dir { key, entries } => {
+            let body = render::spartan::render_directory(&cfg, &format!("Index of {key}"), &entries);
+            write_all_timed(&mut writer, b"2 text/gemini; charset=utf-8\r\n").await?;
+            write_all_timed(&mut writer, body.as_bytes()).await
         }
-        ResolvedTarget::Static(path) => match fs::read(&path) {
-            Ok(bytes) => {
-                let header = format!("2 {}\r\n", mime_type_for(&path));
-                writer.write_all(header.as_bytes()).await?;
-                writer.write_all(&bytes).await?;
-            }
-            Err(_) => writer.write_all(b"4 Not found\r\n").await?,
-        },
-        ResolvedTarget::NotFound => writer.write_all(b"4 Not found\r\n").await?,
+        ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes }) => {
+            write_all_timed(&mut writer, format!("2 {mime}\r\n").as_bytes()).await?;
+            write_all_timed(&mut writer, &bytes).await
+        }
+        ResolvedTarget::Static(StaticEntry::OnDisk { mime, path, .. }) => {
+            write_all_timed(&mut writer, format!("2 {mime}\r\n").as_bytes()).await?;
+            stream_file_timed(&mut writer, &path).await
+        }
+        ResolvedTarget::UnknownWrapper | ResolvedTarget::NotFound => {
+            write_all_timed(&mut writer, b"4 Not found\r\n").await
+        }
     }
-    writer.flush().await
 }
 
 // ---------------------------------------------------------------------------
 // Gemini (TLS 1.2+)
 // ---------------------------------------------------------------------------
 
-async fn run_gemini(cfg: Arc<Config>, addr: SocketAddr) -> std::io::Result<()> {
-    let (Some(cert_path), Some(key_path)) = (&cfg.gemini_cert, &cfg.gemini_key) else {
-        eprintln!("gemini  disabled (set gemini_cert and gemini_key in config)");
-        return Ok(());
-    };
-    if !cert_path.is_file() || !key_path.is_file() {
-        eprintln!(
-            "gemini  disabled (missing cert/key: {}, {})",
-            cert_path.display(),
-            key_path.display()
-        );
+async fn run_gemini(
+    cfg: Arc<Config>,
+    site: SiteHandle,
+    tls_handle: TlsHandle,
+    addr: SocketAddr,
+    global_sem: Arc<Semaphore>,
+) -> std::io::Result<()> {
+    if current_tls(&tls_handle).is_none() {
         return Ok(());
     }
-
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let key = PrivateKeyDer::from_pem_file(key_path)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-    let tls_cfg = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
-
     let listener = TcpListener::bind(addr).await?;
+    let proto_sem = Arc::new(Semaphore::new(cfg.max_other_connections));
+    let host = public_host_for(&cfg, addr);
+    let port = addr.port();
+    let base_url = format_base_url(&cfg, "gemini", addr, 1965);
     println!("gemini  listening on gemini://{addr}");
     loop {
         let (stream, _) = listener.accept().await?;
-        let acc = acceptor.clone();
+        let Some(acc) = current_tls(&tls_handle) else {
+            drop(stream);
+            continue;
+        };
+        let (Ok(gp), Ok(pp)) = (
+            Arc::clone(&global_sem).try_acquire_owned(),
+            Arc::clone(&proto_sem).try_acquire_owned(),
+        ) else {
+            drop(stream);
+            continue;
+        };
         let c = Arc::clone(&cfg);
+        let sh = site.clone();
+        let h = host.clone();
+        let bu = base_url.clone();
         tokio::spawn(async move {
-            if let Ok(tls) = acc.accept(stream).await {
-                let _ = handle_gemini(tls, c).await;
+            let _permits = (gp, pp);
+            if let Ok(Ok(tls)) =
+                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(stream)).await
+            {
+                let _ = handle_gemini(tls, c, sh, h, port, bu).await;
             }
         });
     }
@@ -744,87 +1113,91 @@ async fn run_gemini(cfg: Arc<Config>, addr: SocketAddr) -> std::io::Result<()> {
 async fn handle_gemini(
     stream: tokio_rustls::server::TlsStream<TcpStream>,
     cfg: Arc<Config>,
+    site_handle: SiteHandle,
+    host: String,
+    port: u16,
+    base_url: String,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut buf = BufReader::new(reader);
-    let mut url = String::new();
-    if buf.read_line(&mut url).await? == 0 {
-        return Ok(());
-    }
+    let url = match read_line_limited(&mut buf, MAX_REQUEST_LINE_BYTES).await {
+        Ok(Some(l)) => l,
+        Ok(None) => return Ok(()),
+        Err(_) => return write_all_timed(&mut writer, b"59 Bad request\r\n").await,
+    };
     let url = url.trim_end_matches(['\r', '\n']);
     let Some(rest) = url.strip_prefix("gemini://") else {
-        writer.write_all(b"59 Bad request\r\n").await?;
-        return writer.flush().await;
+        return write_all_timed(&mut writer, b"59 Bad request\r\n").await;
     };
     let req_path = match rest.find('/') {
         Some(idx) => &rest[idx..],
         None => "/",
     };
     let with_wrapper = extract_with_param(req_path);
+    let site = current_site(&site_handle);
 
-    match resolve_target(&cfg, req_path) {
-        ResolvedTarget::Seshao { path, format } => {
-            match load_and_eval_seshao(&cfg, &path, with_wrapper.as_deref()) {
-                Ok(doc) => {
-                    let (ct, body) = render_with_format(
-                        &cfg,
-                        &doc,
-                        format,
-                        "gemini",
-                        "127.0.0.1",
-                        1965,
-                        req_path,
-                        "gemini://127.0.0.1:1965",
-                    );
-                    writer.write_all(format!("20 {ct}\r\n").as_bytes()).await?;
-                    writer.write_all(&body).await?;
-                }
-                Err(e) => {
-                    writer.write_all(format!("40 {e}\r\n").as_bytes()).await?;
-                }
-            }
+    match resolve_target(&cfg, &site, req_path, with_wrapper.as_deref()) {
+        ResolvedTarget::Doc { doc, format } => {
+            let (ct, body) =
+                render_with_format(&cfg, &doc, format, "gemini", &host, port, req_path, &base_url);
+            write_all_timed(&mut writer, format!("20 {ct}\r\n").as_bytes()).await?;
+            write_all_timed(&mut writer, &body).await
         }
-        ResolvedTarget::Dir(dir) => {
-            let entries = list_directory_entries(&dir, &cfg.content_root);
-            let body =
-                render::gemini::render_directory(&cfg, &format!("Index of {req_path}"), &entries);
-            writer
-                .write_all(b"20 text/gemini; charset=utf-8\r\n")
-                .await?;
-            writer.write_all(body.as_bytes()).await?;
+        ResolvedTarget::Dir { key, entries } => {
+            let body = render::gemini::render_directory(&cfg, &format!("Index of {key}"), &entries);
+            write_all_timed(&mut writer, b"20 text/gemini; charset=utf-8\r\n").await?;
+            write_all_timed(&mut writer, body.as_bytes()).await
         }
-        ResolvedTarget::Static(path) => match fs::read(&path) {
-            Ok(bytes) => {
-                let header = format!("20 {}\r\n", mime_type_for(&path));
-                writer.write_all(header.as_bytes()).await?;
-                writer.write_all(&bytes).await?;
-            }
-            Err(_) => writer.write_all(b"51 Not found\r\n").await?,
-        },
-        ResolvedTarget::NotFound => writer.write_all(b"51 Not found\r\n").await?,
+        ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes }) => {
+            write_all_timed(&mut writer, format!("20 {mime}\r\n").as_bytes()).await?;
+            write_all_timed(&mut writer, &bytes).await
+        }
+        ResolvedTarget::Static(StaticEntry::OnDisk { mime, path, .. }) => {
+            write_all_timed(&mut writer, format!("20 {mime}\r\n").as_bytes()).await?;
+            stream_file_timed(&mut writer, &path).await
+        }
+        ResolvedTarget::UnknownWrapper | ResolvedTarget::NotFound => {
+            write_all_timed(&mut writer, b"51 Not found\r\n").await
+        }
     }
-    writer.flush().await
 }
 
 // ---------------------------------------------------------------------------
-// ANSI Truecolor TCP (tests style subscription for :foreground, :background, :bold, :italic, :strikethrough)
+// ANSI / Telnet (RFC 854 IAC on port 23; stays silent for one-shot raw TCP `nc`)
 // ---------------------------------------------------------------------------
 
-async fn run_ansi(cfg: Arc<Config>, addr: SocketAddr) -> std::io::Result<()> {
+async fn run_ansi(
+    cfg: Arc<Config>,
+    site: SiteHandle,
+    addr: SocketAddr,
+    global_sem: Arc<Semaphore>,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    println!("ansi    listening on tcp://{addr}");
+    let proto_sem = Arc::new(Semaphore::new(cfg.max_other_connections));
+    let base_url = format_base_url(&cfg, "ansi", addr, 23);
+    println!("ansi    listening on tcp://{addr} (RFC 854 IAC enabled)");
     loop {
         let (stream, _) = listener.accept().await?;
+        let (Ok(gp), Ok(pp)) = (
+            Arc::clone(&global_sem).try_acquire_owned(),
+            Arc::clone(&proto_sem).try_acquire_owned(),
+        ) else {
+            drop(stream);
+            continue;
+        };
         let c = Arc::clone(&cfg);
-        let base_url = format_base_url(&cfg, "ansi", addr, 23);
+        let sh = site.clone();
+        let bu = base_url.clone();
         tokio::spawn(async move {
-            let _ = handle_ansi(stream, c, base_url).await;
+            let _permits = (gp, pp);
+            let _ = handle_ansi(stream, c, sh, bu).await;
         });
     }
 }
 
-fn render_ansi_route(
+pub fn render_ansi_route(
     cfg: &Config,
+    site_handle: &SiteHandle,
     req_path: &str,
     base_url: &str,
 ) -> (
@@ -834,24 +1207,14 @@ fn render_ansi_route(
     Option<(u8, u8, u8)>,
 ) {
     let with_wrapper = extract_with_param(req_path);
-    match resolve_target(cfg, req_path) {
-        ResolvedTarget::Seshao { path, .. } => {
-            match load_and_eval_seshao(cfg, &path, with_wrapper.as_deref()) {
-                Ok(doc) => {
-                    let page = render::ansi::render_page(&doc, cfg, base_url);
-                    (page.rendered, page.links, page.page_bg, page.page_fg)
-                }
-                Err(e) => (
-                    format!("\x1b[31mError: {e}\x1b[0m\r\n"),
-                    Vec::new(),
-                    None,
-                    None,
-                ),
-            }
+    let site = current_site(site_handle);
+    match resolve_target(cfg, &site, req_path, with_wrapper.as_deref()) {
+        ResolvedTarget::Doc { doc, .. } => {
+            let page = render::ansi::render_page(&doc, cfg, base_url);
+            (page.rendered, page.links, page.page_bg, page.page_fg)
         }
-        ResolvedTarget::Dir(dir) => {
-            let entries = list_directory_entries(&dir, &cfg.content_root);
-            let mut s = format!("\x1b[1mIndex of {req_path}\x1b[0m\r\n\r\n");
+        ResolvedTarget::Dir { key, entries } => {
+            let mut s = format!("\x1b[1mIndex of {key}\x1b[0m\r\n\r\n");
             let mut links = Vec::new();
             for (idx, (name, href, is_dir)) in entries.into_iter().enumerate() {
                 let n = idx + 1;
@@ -865,11 +1228,15 @@ fn render_ansi_route(
             }
             (s, links, None, None)
         }
-        ResolvedTarget::Static(path) => {
-            let txt = fs::read_to_string(&path).unwrap_or_else(|_| "Not found\r\n".to_string());
+        ResolvedTarget::Static(StaticEntry::InMemory { bytes, .. }) => {
+            let txt = String::from_utf8_lossy(&bytes).replace('\n', "\r\n");
+            (txt, Vec::new(), None, None)
+        }
+        ResolvedTarget::Static(StaticEntry::OnDisk { path, .. }) => {
+            let txt = fs::read_to_string(&path).unwrap_or_else(|_| "File unreadable\r\n".to_string());
             (txt.replace('\n', "\r\n"), Vec::new(), None, None)
         }
-        ResolvedTarget::NotFound => (
+        ResolvedTarget::UnknownWrapper | ResolvedTarget::NotFound => (
             "\x1b[31mNot found\x1b[0m\r\n".to_string(),
             Vec::new(),
             None,
@@ -878,92 +1245,195 @@ fn render_ansi_route(
     }
 }
 
+async fn render_ansi_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    cfg: &Config,
+    site_handle: &SiteHandle,
+    current: &str,
+    base_url: &str,
+    status_msg: Option<&str>,
+) -> std::io::Result<Vec<(usize, String, bool)>> {
+    let (out, links, page_bg, page_fg) = render_ansi_route(cfg, site_handle, current, base_url);
+    let osc = render::ansi::page_osc_colors(page_bg, page_fg);
+    let mut frame = format!("{osc}\x1b[0m\x1b[2J\x1b[H");
+    frame.push_str(&out);
+    if let Some(msg) = status_msg {
+        frame.push_str(&format!("\r\n\x1b[33m{msg}\x1b[0m\r\n"));
+    }
+    let max_n = links.len();
+    frame.push_str(&format!(
+        "\r\n\x1b[2m[{current}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m\r\n> "
+    ));
+    write_all_timed(writer, frame.as_bytes()).await?;
+    Ok(links)
+}
+
 async fn handle_ansi(
     stream: TcpStream,
     cfg: Arc<Config>,
+    site_handle: SiteHandle,
     base_url: String,
 ) -> std::io::Result<()> {
-    let (reader, mut writer) = stream.into_split();
-    let mut buf = BufReader::new(reader);
-    let mut line = String::new();
+    let (mut reader, mut writer) = stream.into_split();
+    let mut telnet = TelnetParser::new();
+    let mut raw_buf = [0u8; 512];
+    let mut cmd_buf = String::new();
+    let mut saw_iac = false;
 
-    // If a client sends an initial path immediately (one-shot `nc` / script), render it once and close.
-    let initial = tokio::time::timeout(
-        std::time::Duration::from_millis(200),
-        buf.read_line(&mut line),
-    )
-    .await;
-
+    // Peek briefly: if a client sends a plain path immediately (one-shot `nc` / script),
+    // serve it once and close. If it sends Telnet IAC bytes, negotiate and enter interactive mode.
+    let initial = tokio::time::timeout(Duration::from_millis(200), reader.read(&mut raw_buf)).await;
     if let Ok(Ok(n)) = initial
         && n > 0
     {
-        let trimmed = line.trim();
-        let req_path = if trimmed.is_empty() { "/" } else { trimmed };
-        let (out, _, page_bg, page_fg) = render_ansi_route(&cfg, req_path, &base_url);
-        if page_bg.is_some() || page_fg.is_some() {
-            let osc = render::ansi::page_osc_colors(page_bg, page_fg);
-            writer.write_all(osc.as_bytes()).await?;
+        let (events, replies) = telnet.feed(&raw_buf[..n]);
+        if !replies.is_empty() {
+            saw_iac = true;
+            write_all_timed(&mut writer, &replies).await?;
         }
-        writer.write_all(out.as_bytes()).await?;
-        return writer.flush().await;
+        let mut ready_cmd = None;
+        for ev in events {
+            match ev {
+                TelnetEvent::Data(b'\r') | TelnetEvent::Data(b'\n') => {
+                    ready_cmd = Some(std::mem::take(&mut cmd_buf));
+                    break;
+                }
+                TelnetEvent::Data(b) if (0x20..=0x7e).contains(&b) && cmd_buf.len() < MAX_TELNET_CMD_LEN => {
+                    cmd_buf.push(b as char);
+                }
+                _ => {}
+            }
+        }
+        if !saw_iac && let Some(path_str) = ready_cmd {
+            let trimmed = path_str.trim();
+            let req_path = if trimmed.is_empty() { "/" } else { trimmed };
+            let (out, _, page_bg, page_fg) =
+                render_ansi_route(&cfg, &site_handle, req_path, &base_url);
+            if page_bg.is_some() || page_fg.is_some() {
+                let osc = render::ansi::page_osc_colors(page_bg, page_fg);
+                write_all_timed(&mut writer, osc.as_bytes()).await?;
+            }
+            return write_all_timed(&mut writer, out.as_bytes()).await;
+        }
     }
 
-    // Interactive BBS/Telnet session loop: numbered links, back, reload, /path, quit.
+    // Interactive ANSI / Telnet BBS session loop.
     let mut current = "/".to_string();
     let mut history: Vec<String> = Vec::new();
     let mut status_msg: Option<String> = None;
+    let mut links =
+        render_ansi_frame(&mut writer, &cfg, &site_handle, &current, &base_url, None).await?;
+
+    let mut last_was_cr = false;
 
     loop {
-        let (out, links, page_bg, page_fg) = render_ansi_route(&cfg, &current, &base_url);
-        let osc = render::ansi::page_osc_colors(page_bg, page_fg);
-        let mut frame = format!("{osc}\x1b[0m\x1b[2J\x1b[H");
-        frame.push_str(&out);
-        if let Some(msg) = status_msg.take() {
-            frame.push_str(&format!("\r\n\x1b[33m{msg}\x1b[0m\r\n"));
+        let n = match tokio::time::timeout(INTERACTIVE_IDLE_TIMEOUT, reader.read(&mut raw_buf)).await
+        {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => break,
+        };
+        let (events, replies) = telnet.feed(&raw_buf[..n]);
+        if !replies.is_empty() {
+            write_all_timed(&mut writer, &replies).await?;
         }
-        let max_n = links.len();
-        frame.push_str(&format!(
-            "\r\n\x1b[2m[{current}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m\r\n> "
-        ));
-        writer.write_all(frame.as_bytes()).await?;
-        writer.flush().await?;
 
-        line.clear();
-        let n = buf.read_line(&mut line).await?;
-        if n == 0 {
-            break;
-        }
-        let cmd = line.trim();
-        if cmd.eq_ignore_ascii_case("q") || cmd.eq_ignore_ascii_case("quit") {
-            writer
-                .write_all(format!("{}Bye.\r\n", render::ansi::reset_osc_colors()).as_bytes())
-                .await?;
-            writer.flush().await?;
-            break;
-        } else if cmd.eq_ignore_ascii_case("b") || cmd.eq_ignore_ascii_case("back") {
-            if let Some(prev) = history.pop() {
-                current = prev;
-            } else {
-                status_msg = Some("Already at the start of history.".to_string());
+        let mut cmds: Vec<String> = Vec::new();
+        for ev in events {
+            match ev {
+                TelnetEvent::Data(b'\r') => {
+                    last_was_cr = true;
+                    let cmd = std::mem::take(&mut cmd_buf);
+                    cmds.push(cmd);
+                }
+                TelnetEvent::Data(b'\n') => {
+                    if last_was_cr {
+                        last_was_cr = false;
+                        continue;
+                    }
+                    let cmd = std::mem::take(&mut cmd_buf);
+                    cmds.push(cmd);
+                }
+                TelnetEvent::Data(0x03) | TelnetEvent::Interrupt => {
+                    last_was_cr = false;
+                    cmds.push("q".to_string());
+                }
+                TelnetEvent::Data(0x7f) | TelnetEvent::Data(0x08) | TelnetEvent::EraseChar => {
+                    last_was_cr = false;
+                    cmd_buf.pop();
+                }
+                TelnetEvent::EraseLine => {
+                    last_was_cr = false;
+                    cmd_buf.clear();
+                }
+                TelnetEvent::AreYouThere => {
+                    last_was_cr = false;
+                    write_all_timed(&mut writer, b"\r\n[SESHAO is here]\r\n> ").await?;
+                }
+                TelnetEvent::WindowSize(_, _) => {}
+                TelnetEvent::Data(b)
+                    if (0x20..=0x7e).contains(&b) && cmd_buf.len() < MAX_TELNET_CMD_LEN =>
+                {
+                    last_was_cr = false;
+                    cmd_buf.push(b as char);
+                }
+                _ => {
+                    last_was_cr = false;
+                }
             }
-        } else if cmd.eq_ignore_ascii_case("r") || cmd.eq_ignore_ascii_case("reload") || cmd.is_empty() {
-            continue;
-        } else if cmd.starts_with('/') {
-            history.push(current);
-            current = cmd.to_string();
-        } else if let Ok(idx) = cmd.parse::<usize>() {
-            if let Some((_, target, is_internal)) = links.iter().find(|(num, _, _)| *num == idx) {
-                if *is_internal {
-                    history.push(current);
-                    current = target.clone();
+        }
+
+        for cmd in cmds {
+            let cmd = cmd.trim();
+            if cmd.eq_ignore_ascii_case("q") || cmd.eq_ignore_ascii_case("quit") {
+                let bye = format!("{}Bye.\r\n", render::ansi::reset_osc_colors());
+                let _ = write_all_timed(&mut writer, bye.as_bytes()).await;
+                return Ok(());
+            } else if cmd.eq_ignore_ascii_case("b") || cmd.eq_ignore_ascii_case("back") {
+                if let Some(prev) = history.pop() {
+                    current = prev;
                 } else {
-                    status_msg = Some(format!("External link (not fetched): {target}"));
+                    status_msg = Some("Already at the start of history.".to_string());
+                }
+            } else if cmd.eq_ignore_ascii_case("r")
+                || cmd.eq_ignore_ascii_case("reload")
+                || cmd.is_empty()
+            {
+                // re-render
+            } else if cmd.starts_with('/') {
+                if history.len() > 64 {
+                    history.remove(0);
+                }
+                history.push(current);
+                current = cmd.to_string();
+            } else if let Ok(idx) = cmd.parse::<usize>() {
+                if let Some((_, target, is_internal)) =
+                    links.iter().find(|(num, _, _)| *num == idx)
+                {
+                    if *is_internal {
+                        if history.len() > 64 {
+                            history.remove(0);
+                        }
+                        history.push(current);
+                        current = target.clone();
+                    } else {
+                        status_msg = Some(format!("External link (not fetched): {target}"));
+                    }
+                } else {
+                    status_msg = Some(format!("No link [{idx}] on this page."));
                 }
             } else {
-                status_msg = Some(format!("No link [{idx}] on this page."));
+                status_msg = Some(format!("Unknown command: {cmd}"));
             }
-        } else {
-            status_msg = Some(format!("Unknown command: {cmd}"));
+
+            links = render_ansi_frame(
+                &mut writer,
+                &cfg,
+                &site_handle,
+                &current,
+                &base_url,
+                status_msg.take().as_deref(),
+            )
+            .await?;
         }
     }
 

@@ -56,6 +56,18 @@ impl Env {
         Self::default()
     }
 
+    /// Return sorted names of all 1-argument macros currently visible in this scope.
+    pub fn one_arg_macros(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .macros
+            .iter()
+            .filter(|(_, def)| def.params.len() == 1)
+            .map(|(k, _)| k.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
     fn clear_macros(&mut self) {
         self.macros.clear();
     }

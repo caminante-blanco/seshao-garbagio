@@ -8,12 +8,15 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub content_root: PathBuf,
     pub http_socket: Option<SocketAddr>,
+    pub https_socket: Option<SocketAddr>,
     pub gopher_socket: Option<SocketAddr>,
     pub finger_socket: Option<SocketAddr>,
     pub spartan_socket: Option<SocketAddr>,
     pub gemini_socket: Option<SocketAddr>,
     pub ansi_socket: Option<SocketAddr>,
     pub ssh_socket: Option<SocketAddr>,
+    pub https_cert: Option<PathBuf>,
+    pub https_key: Option<PathBuf>,
     pub gemini_cert: Option<PathBuf>,
     pub gemini_key: Option<PathBuf>,
     pub ssh_host_key: Option<PathBuf>,
@@ -24,6 +27,14 @@ pub struct Config {
     /// Wire path prefix reserved for virtual `:-seshao` routes (default: `"/s"`).
     #[serde(default = "default_seshao_prefix")]
     pub seshao_prefix: String,
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    #[serde(default = "default_max_http_connections")]
+    pub max_http_connections: usize,
+    #[serde(default = "default_max_other_connections")]
+    pub max_other_connections: usize,
+    #[serde(default = "default_max_ssh_connections")]
+    pub max_ssh_connections: usize,
     #[serde(default)]
     pub custom_logic: CustomLogicConfig,
 }
@@ -52,6 +63,22 @@ fn default_seshao_prefix() -> String {
     "/s".to_string()
 }
 
+fn default_max_connections() -> usize {
+    40_960
+}
+
+fn default_max_http_connections() -> usize {
+    16_384
+}
+
+fn default_max_other_connections() -> usize {
+    1_024
+}
+
+fn default_max_ssh_connections() -> usize {
+    128
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path)
@@ -77,6 +104,20 @@ impl Config {
             format!("/{trimmed}")
         };
 
+        if let Some(cert) = cfg.https_cert.take() {
+            cfg.https_cert = Some(if cert.is_relative() {
+                base_dir.join(cert)
+            } else {
+                cert
+            });
+        }
+        if let Some(key) = cfg.https_key.take() {
+            cfg.https_key = Some(if key.is_relative() {
+                base_dir.join(key)
+            } else {
+                key
+            });
+        }
         if let Some(cert) = cfg.gemini_cert.take() {
             cfg.gemini_cert = Some(if cert.is_relative() {
                 base_dir.join(cert)

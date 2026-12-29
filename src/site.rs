@@ -1,0 +1,434 @@
+use crate::ast::Document;
+use crate::config::Config;
+use crate::eval::{eval_document_with, load_upstream_env};
+use crate::parser::parse_document;
+use crate::render::{self, mime_type_for};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+/// Files up to 2 MiB are cached in RAM; larger files store a pre-validated path for streaming.
+pub const MAX_IN_MEMORY_STATIC_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct CachedDoc {
+    /// Pre-evaluated default document (no `:-with` wrapper).
+    pub default: Arc<Document>,
+    /// Pre-evaluated `:-with` wrapper variants (only valid 1-arg `def`s in scope).
+    pub wrappers: HashMap<String, Arc<Document>>,
+    /// Relative path inside `content_root` (used for Finger level listing labels).
+    pub file_name: String,
+}
+
+impl CachedDoc {
+    pub fn get(&self, with: Option<&str>) -> Option<Arc<Document>> {
+        match with {
+            None => Some(Arc::clone(&self.default)),
+            Some(name) => self.wrappers.get(name).cloned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum StaticEntry {
+    InMemory {
+        mime: &'static str,
+        bytes: Arc<[u8]>,
+    },
+    /// Pre-validated canonical path strictly inside `content_root` (never built from request input).
+    OnDisk {
+        mime: &'static str,
+        len: u64,
+        path: PathBuf,
+    },
+}
+
+/// Lightweight snapshot of `(relative_path, byte_len, mtime)` used for change detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteFingerprint(Vec<(String, u64, Option<SystemTime>)>);
+
+/// Immutable in-memory virtual site map. Request handlers only perform `HashMap` lookups and
+/// never construct OS paths from user input.
+#[derive(Debug)]
+pub struct Site {
+    /// Normalized `.seshao` document stems (e.g., `"/index"`, `"/coolbeanz"`, `"/sub/nested"`).
+    pub docs: HashMap<String, CachedDoc>,
+    /// Exact literal static paths (includes `*.seshao` and `.seshao` dotfiles; excludes all other dotfiles).
+    pub static_files: HashMap<String, StaticEntry>,
+    /// Pre-computed directory listings (dotfiles hidden from listings).
+    pub dirs: HashMap<String, Vec<(String, String, bool)>>,
+    /// Pre-rendered reverse-chronological Finger level pages (keyed by `""` / `"/"` / `"/sub"`).
+    pub finger_levels: HashMap<String, String>,
+    pub fingerprint: SiteFingerprint,
+}
+
+/// Compute a cheap fingerprint of every indexable file under `content_root` without reading file contents.
+pub fn compute_fingerprint(content_root: &Path) -> SiteFingerprint {
+    let mut items = Vec::new();
+    collect_fingerprint(content_root, content_root, &mut items);
+    items.sort();
+    SiteFingerprint(items)
+}
+
+fn collect_fingerprint(
+    content_root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, u64, Option<SystemTime>)>,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        // Skip all dotfiles except `.seshao`.
+        if name.starts_with('.') && name != ".seshao" {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(canon) = path.canonicalize() else {
+            continue;
+        };
+        if !canon.starts_with(content_root) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&canon) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_fingerprint(content_root, &canon, out);
+        } else if meta.is_file()
+            && let Ok(rel) = path.strip_prefix(content_root)
+        {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            out.push((rel_str, meta.len(), meta.modified().ok()));
+        }
+    }
+}
+
+/// Walk `content_root` once and build a complete, immutable `Site` snapshot.
+pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
+    let root = &cfg.content_root;
+    let fingerprint = compute_fingerprint(root);
+
+    let mut docs: HashMap<String, CachedDoc> = HashMap::new();
+    let mut static_files: HashMap<String, StaticEntry> = HashMap::new();
+    let mut dirs: HashMap<String, Vec<(String, String, bool)>> = HashMap::new();
+    // Track per-directory posts & child subdirs for Finger level linearization.
+    let mut dir_posts: BTreeMap<String, Vec<(String, String, Arc<Document>)>> = BTreeMap::new();
+    let mut dir_subdirs: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+
+    walk_dir(
+        cfg,
+        root,
+        root,
+        &mut docs,
+        &mut static_files,
+        &mut dirs,
+        &mut dir_posts,
+        &mut dir_subdirs,
+    )?;
+
+    // Build pre-rendered Finger level views for every indexed directory.
+    let mut finger_levels: HashMap<String, String> = HashMap::new();
+    let all_dir_keys: Vec<String> = dirs.keys().cloned().collect();
+    for dir_key in all_dir_keys {
+        let mut posts = dir_posts.remove(&dir_key).unwrap_or_default();
+        let mut subdirs = dir_subdirs.remove(&dir_key).unwrap_or_default();
+        posts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut out = String::new();
+        let level_label = if dir_key.is_empty() {
+            "/"
+        } else {
+            dir_key.as_str()
+        };
+        out.push_str(&format!("SESHAO Finger — {level_label} (newest first)\r\n"));
+        out.push_str(&"=".repeat(70));
+        out.push_str("\r\n\r\n");
+
+        for (idx, (_, name, doc)) in posts.iter().enumerate() {
+            if idx > 0 {
+                out.push_str("\r\n");
+                out.push_str(&"=".repeat(70));
+                out.push_str("\r\n\r\n");
+            }
+            out.push_str(&format!("[file: {name}]\r\n"));
+            out.push_str(&render::finger::render_document(
+                doc,
+                cfg,
+                "finger",
+                finger_base_url,
+            ));
+        }
+
+        if !subdirs.is_empty() {
+            out.push_str("\r\n");
+            out.push_str(&"=".repeat(70));
+            out.push_str("\r\nNested levels:\r\n");
+            let base = finger_base_url.trim_end_matches('/');
+            for (name, href) in subdirs {
+                out.push_str(&format!("  {name}/ -> {base}{href}\r\n"));
+            }
+        }
+
+        if posts.is_empty() && out.lines().count() <= 2 {
+            out.push_str("No .seshao posts at this level.\r\n");
+        }
+
+        finger_levels.insert(dir_key, out);
+    }
+
+    Ok(Site {
+        docs,
+        static_files,
+        dirs,
+        finger_levels,
+        fingerprint,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_dir(
+    cfg: &Config,
+    content_root: &Path,
+    dir: &Path,
+    docs: &mut HashMap<String, CachedDoc>,
+    static_files: &mut HashMap<String, StaticEntry>,
+    dirs: &mut HashMap<String, Vec<(String, String, bool)>>,
+    dir_posts: &mut BTreeMap<String, Vec<(String, String, Arc<Document>)>>,
+    dir_subdirs: &mut BTreeMap<String, Vec<(String, String)>>,
+) -> Result<(), String> {
+    let rel_dir = dir
+        .strip_prefix(content_root)
+        .map_err(|e| format!("failed to strip prefix: {e}"))?;
+    let dir_key = if rel_dir.as_os_str().is_empty() {
+        String::new()
+    } else {
+        format!("/{}", rel_dir.to_string_lossy().replace('\\', "/"))
+    };
+
+    let mut listing: Vec<(String, String, bool)> = Vec::new();
+    let rd = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
+
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let is_dotfile = name.starts_with('.');
+        // Strictly ignore all dotfiles/dotdirs except literal `.seshao` files.
+        if is_dotfile && name != ".seshao" {
+            continue;
+        }
+
+        let raw_path = entry.path();
+        let Ok(canon) = raw_path.canonicalize() else {
+            continue;
+        };
+        if !canon.starts_with(content_root) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&canon) else {
+            continue;
+        };
+        let Ok(rel) = raw_path.strip_prefix(content_root) else {
+            continue;
+        };
+        let url_path = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
+
+        if meta.is_dir() {
+            if is_dotfile {
+                continue;
+            }
+            listing.push((name.clone(), url_path.clone(), true));
+            dir_subdirs
+                .entry(dir_key.clone())
+                .or_default()
+                .push((name, format!("{url_path}/")));
+            walk_dir(
+                cfg,
+                content_root,
+                &canon,
+                docs,
+                static_files,
+                dirs,
+                dir_posts,
+                dir_subdirs,
+            )?;
+        } else if meta.is_file() {
+            // Index literal static file (including `.seshao` dotfiles and `*.seshao` sources).
+            let mime = mime_type_for(&raw_path);
+            let static_entry = if meta.len() <= MAX_IN_MEMORY_STATIC_BYTES as u64 {
+                let bytes = fs::read(&canon)
+                    .map_err(|e| format!("failed to read {}: {e}", canon.display()))?;
+                StaticEntry::InMemory {
+                    mime,
+                    bytes: Arc::from(bytes.into_boxed_slice()),
+                }
+            } else {
+                StaticEntry::OnDisk {
+                    mime,
+                    len: meta.len(),
+                    path: canon.clone(),
+                }
+            };
+            static_files.insert(url_path.clone(), static_entry);
+
+            // Keep dotfiles (including `.seshao`) out of visible directory listings.
+            if !is_dotfile {
+                listing.push((name.clone(), url_path.clone(), false));
+            }
+
+            // If this is a named `*.seshao` document (not the `.seshao` dotfile), parse & eval it.
+            if !is_dotfile && raw_path.extension().and_then(|e| e.to_str()) == Some("seshao") {
+                let stem = url_path.strip_suffix(".seshao").unwrap_or(&url_path);
+                let src = fs::read_to_string(&canon)
+                    .map_err(|e| format!("failed to read {}: {e}", canon.display()))?;
+                let exprs =
+                    parse_document(&src).map_err(|e| format!("in {}: {e}", canon.display()))?;
+                let base_env = load_upstream_env(content_root, &canon)?;
+                let default_doc = eval_document_with(&exprs, base_env.clone(), None)
+                    .map_err(|e| format!("in {}: {e}", canon.display()))?;
+                let default_arc = Arc::new(default_doc);
+
+                // Pre-evaluate valid 1-argument `def` wrapper variants from upstream `.seshao`.
+                let mut wrappers = HashMap::new();
+                for wname in base_env.one_arg_macros() {
+                    if let Ok(wdoc) = eval_document_with(&exprs, base_env.clone(), Some(&wname)) {
+                        wrappers.insert(wname, Arc::new(wdoc));
+                    }
+                }
+
+                let date = default_arc
+                    .metadata
+                    .get("created-at")
+                    .map(|v| v.as_str_lossy())
+                    .unwrap_or_default();
+                dir_posts
+                    .entry(dir_key.clone())
+                    .or_default()
+                    .push((date, name.clone(), Arc::clone(&default_arc)));
+
+                docs.insert(
+                    stem.to_string(),
+                    CachedDoc {
+                        default: default_arc,
+                        wrappers,
+                        file_name: name,
+                    },
+                );
+            }
+        }
+    }
+
+    listing.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    dirs.insert(dir_key, listing);
+    Ok(())
+}
+
+impl Site {
+    /// Look up a normalized directory key (`""` for root, `"/sub"` for `/sub/`).
+    pub fn normalize_dir_key(path: &str) -> String {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() || trimmed == "/" {
+            String::new()
+        } else if trimmed.starts_with('/') {
+            trimmed.to_string()
+        } else {
+            format!("/{trimmed}")
+        }
+    }
+
+    /// Look up a `.seshao` document by virtual stem (e.g., `""`, `"/"`, `"/coolbeanz"`, `"/sub/"`).
+    pub fn get_doc_by_stem(&self, stem: &str) -> Option<&CachedDoc> {
+        let trimmed = stem.trim_end_matches('/');
+        if trimmed.is_empty() || trimmed == "/" {
+            return self.docs.get("/index");
+        }
+        let with_slash = if trimmed.starts_with('/') {
+            trimmed.to_string()
+        } else {
+            format!("/{trimmed}")
+        };
+        if let Some(doc) = self.docs.get(&with_slash) {
+            return Some(doc);
+        }
+        if let Some(base) = with_slash.strip_suffix(".seshao")
+            && let Some(doc) = self.docs.get(base)
+        {
+            return Some(doc);
+        }
+        let index_key = format!("{with_slash}/index");
+        self.docs.get(&index_key)
+    }
+
+    pub fn get_static(&self, path: &str) -> Option<&StaticEntry> {
+        let key = if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/{path}")
+        };
+        self.static_files.get(&key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CustomLogicConfig;
+
+    #[test]
+    fn builds_site_allowing_seshao_dotfile_and_blocking_other_dotfiles() {
+        let tmp = std::env::temp_dir().join(format!("seshao_site_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join(".seshao"), "(* :background (# fbf1c7))\n(def :dark (x) ((* :background (# 282828))) (x))\n").unwrap();
+        fs::write(tmp.join(".env"), "SECRET=nope\n").unwrap();
+        fs::write(tmp.join("index.seshao"), "(metadata :-title [Hi])\n(text [Hello])\n").unwrap();
+        fs::write(tmp.join("hello.txt"), "world").unwrap();
+
+        let cfg = Config {
+            content_root: tmp.canonicalize().unwrap(),
+            http_socket: None,
+            https_socket: None,
+            gopher_socket: None,
+            finger_socket: None,
+            spartan_socket: None,
+            gemini_socket: None,
+            ansi_socket: None,
+            ssh_socket: None,
+            https_cert: None,
+            https_key: None,
+            gemini_cert: None,
+            gemini_key: None,
+            ssh_host_key: None,
+            site_title: "Test".to_string(),
+            public_host: None,
+            seshao_prefix: "/s".to_string(),
+            max_connections: 100,
+            max_http_connections: 100,
+            max_other_connections: 100,
+            max_ssh_connections: 100,
+            custom_logic: CustomLogicConfig::default(),
+        };
+
+        let site = build_site(&cfg, "finger://127.0.0.1:7979").unwrap();
+        // `.seshao` IS allowed directly as raw text, `.env` is NOT.
+        assert!(site.get_static("/.seshao").is_some());
+        assert!(site.get_static("/.env").is_none());
+        assert!(site.get_static("/hello.txt").is_some());
+        // `.seshao` stays hidden from visible directory listings.
+        let root_listing = site.dirs.get("").unwrap();
+        assert!(!root_listing.iter().any(|(n, _, _)| n == ".seshao" || n == ".env"));
+        // Default doc and `:dark` wrapper are pre-evaluated.
+        let doc = site.get_doc_by_stem("/").unwrap();
+        assert_eq!(doc.default.page_background.as_deref(), Some("fbf1c7"));
+        assert_eq!(doc.get(Some("dark")).unwrap().page_background.as_deref(), Some("282828"));
+        assert!(doc.get(Some("nonexistent")).is_none());
+        // Finger level view is pre-rendered.
+        assert!(site.finger_levels.get("").unwrap().contains("Hello"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
