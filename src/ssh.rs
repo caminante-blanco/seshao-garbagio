@@ -200,8 +200,8 @@ impl Handler for SeshaoSshHandler {
             "proto=ssh ip={} event=auth_publickey user=\"{}\" alg=\"{}\" fp=\"{}\"",
             self.peer_ip,
             crate::sanitize_log(user, 128),
-            crate::sanitize_log(key.algorithm().as_str(), 64),
-            key.fingerprint(russh::keys::HashAlg::Sha256)
+            crate::sanitize_log(key.algorithm.as_str(), 64),
+            key.public_key.fingerprint(russh::keys::HashAlg::Sha256)
         );
         Ok(Auth::Accept)
     }
