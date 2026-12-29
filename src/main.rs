@@ -807,7 +807,7 @@ async fn handle_gemini(
 }
 
 // ---------------------------------------------------------------------------
-// ANSI Truecolor TCP (tests style subscription for :color, :bold, :italic, :strikethrough)
+// ANSI Truecolor TCP (tests style subscription for :foreground, :background, :bold, :italic, :strikethrough)
 // ---------------------------------------------------------------------------
 
 async fn run_ansi(cfg: Arc<Config>, addr: SocketAddr) -> std::io::Result<()> {
@@ -827,16 +827,26 @@ fn render_ansi_route(
     cfg: &Config,
     req_path: &str,
     base_url: &str,
-) -> (String, Vec<(usize, String, bool)>) {
+) -> (
+    String,
+    Vec<(usize, String, bool)>,
+    Option<(u8, u8, u8)>,
+    Option<(u8, u8, u8)>,
+) {
     let with_wrapper = extract_with_param(req_path);
     match resolve_target(cfg, req_path) {
         ResolvedTarget::Seshao { path, .. } => {
             match load_and_eval_seshao(cfg, &path, with_wrapper.as_deref()) {
                 Ok(doc) => {
                     let page = render::ansi::render_page(&doc, cfg, base_url);
-                    (page.rendered, page.links)
+                    (page.rendered, page.links, page.page_bg, page.page_fg)
                 }
-                Err(e) => (format!("\x1b[31mError: {e}\x1b[0m\r\n"), Vec::new()),
+                Err(e) => (
+                    format!("\x1b[31mError: {e}\x1b[0m\r\n"),
+                    Vec::new(),
+                    None,
+                    None,
+                ),
             }
         }
         ResolvedTarget::Dir(dir) => {
@@ -853,13 +863,18 @@ fn render_ansi_route(
                 s.push_str(&format!("  \x1b[2m[{n}]\x1b[0m {name} ({target})\r\n"));
                 links.push((n, target, true));
             }
-            (s, links)
+            (s, links, None, None)
         }
         ResolvedTarget::Static(path) => {
             let txt = fs::read_to_string(&path).unwrap_or_else(|_| "Not found\r\n".to_string());
-            (txt.replace('\n', "\r\n"), Vec::new())
+            (txt.replace('\n', "\r\n"), Vec::new(), None, None)
         }
-        ResolvedTarget::NotFound => ("\x1b[31mNot found\x1b[0m\r\n".to_string(), Vec::new()),
+        ResolvedTarget::NotFound => (
+            "\x1b[31mNot found\x1b[0m\r\n".to_string(),
+            Vec::new(),
+            None,
+            None,
+        ),
     }
 }
 
@@ -884,7 +899,7 @@ async fn handle_ansi(
     {
         let trimmed = line.trim();
         let req_path = if trimmed.is_empty() { "/" } else { trimmed };
-        let (out, _) = render_ansi_route(&cfg, req_path, &base_url);
+        let (out, _, _, _) = render_ansi_route(&cfg, req_path, &base_url);
         writer.write_all(out.as_bytes()).await?;
         return writer.flush().await;
     }
@@ -895,19 +910,32 @@ async fn handle_ansi(
     let mut status_msg: Option<String> = None;
 
     loop {
-        let (out, links) = render_ansi_route(&cfg, &current, &base_url);
-        writer.write_all(b"\x1b[2J\x1b[H").await?;
-        writer.write_all(out.as_bytes()).await?;
+        let (out, links, page_bg, page_fg) = render_ansi_route(&cfg, &current, &base_url);
+        let base_sgr = render::ansi::page_base_sgr(page_bg, page_fg);
+        let mut frame = if page_bg.is_some() {
+            format!("{base_sgr}\x1b[2J\x1b[H")
+        } else {
+            "\x1b[0m\x1b[2J\x1b[H".to_string()
+        };
+        frame.push_str(&out);
         if let Some(msg) = status_msg.take() {
-            writer
-                .write_all(format!("\r\n\x1b[33m{msg}\x1b[0m\r\n").as_bytes())
-                .await?;
+            if page_bg.is_some() {
+                frame.push_str(&format!("{base_sgr}\x1b[K\r\n{base_sgr}\x1b[33m{msg}{base_sgr}\x1b[K\r\n"));
+            } else {
+                frame.push_str(&format!("\r\n\x1b[33m{msg}\x1b[0m\r\n"));
+            }
         }
         let max_n = links.len();
-        let prompt = format!(
-            "\r\n\x1b[2m[{current}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m\r\n> "
-        );
-        writer.write_all(prompt.as_bytes()).await?;
+        if page_bg.is_some() {
+            frame.push_str(&format!(
+                "{base_sgr}\x1b[K\r\n{base_sgr}\x1b[2m[{current}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit{base_sgr}\x1b[K\r\n{base_sgr}> "
+            ));
+        } else {
+            frame.push_str(&format!(
+                "\r\n\x1b[2m[{current}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m\r\n> "
+            ));
+        }
+        writer.write_all(frame.as_bytes()).await?;
         writer.flush().await?;
 
         line.clear();
@@ -917,7 +945,7 @@ async fn handle_ansi(
         }
         let cmd = line.trim();
         if cmd.eq_ignore_ascii_case("q") || cmd.eq_ignore_ascii_case("quit") {
-            writer.write_all(b"Bye.\r\n").await?;
+            writer.write_all(b"\x1b[0mBye.\r\n").await?;
             writer.flush().await?;
             break;
         } else if cmd.eq_ignore_ascii_case("b") || cmd.eq_ignore_ascii_case("back") {

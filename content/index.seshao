@@ -25,7 +25,7 @@ This line starts a new paragraph because a newline begins a new <p> in HTML.])
   (text [All macros use the canonical 4-element form with static, non-eager argument substitution and outer-scope-until-done binding (no direct self-recursion):])
   (literal-block :-lang [seshao] [(* :heading-color (# 458588))
 (def :heading (level body) ()
-  (heading :level (color (* :heading-color) :body)))
+  (heading :level (foreground (* :heading-color) :body)))
 (def :dark (input)
   ((* :heading-color (# 83a598)))
   ((custom-logic :theme-dark) (input)))])
@@ -51,7 +51,7 @@ This line starts a new paragraph because a newline begins a new <p> in HTML.])
 
 (section :-id [formatting]
   (heading (+ 2) (text [Formatting Showcase]))
-  (text [Inline styles: ]) (italic [italic]) (text [, ]) (bold [bold]) (text [, ]) (strikethrough [struck]) (text [, ]) (literal [inline code]) (text [, and ]) (color (# 354536) (font [monospace] (font-size (+ 1.1) [color + font + rem size]))) (text [.])
+  (text [Inline styles: ]) (italic [italic]) (text [, ]) (bold [bold]) (text [, ]) (strikethrough [struck]) (text [, ]) (literal [inline code]) (text [, and ]) (foreground (# 354536) (font [monospace] (font-size (+ 1.1) [foreground + font + rem size]))) (text [.])
   (text [
 Footnote example]) (note [Rendered as superscript links in HTML and collected at EOF in Gopher, Gemini, Spartan, and Finger.])
   (quote (text [The ships hung in the sky in much the same way that bricks don't.]))

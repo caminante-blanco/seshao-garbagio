@@ -150,6 +150,19 @@ pub fn eval_document(exprs: &[Expr], env: Env) -> Result<Document, EvalError> {
     eval_document_with(exprs, env, None)
 }
 
+fn extract_root_color(env: &Env, name: &str) -> Option<String> {
+    let val = env.dynamics.get(name)?;
+    let raw = val.as_str_lossy();
+    let clean = raw.strip_prefix('#').unwrap_or(&raw).trim().to_string();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+fn extract_root_value(env: &Env, name: &str) -> Option<String> {
+    let val = env.dynamics.get(name)?;
+    let clean = val.as_str_lossy().trim().to_string();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
 pub fn eval_document_with(
     exprs: &[Expr],
     mut env: Env,
@@ -179,24 +192,75 @@ pub fn eval_document_with(
                 content_exprs.push(expr.clone());
             }
         }
-        if !env.macros.contains_key(clean) {
-            return Err(err(format!("unknown :-with wrapper ':{clean}'")));
+        let mac = env
+            .macros
+            .get(clean)
+            .cloned()
+            .ok_or_else(|| err(format!("unknown :-with wrapper ':{clean}'")))?;
+        if mac.params.len() != 1 {
+            return Err(err(format!(
+                "macro ':{clean}' expects {} argument(s), got 1",
+                mac.params.len()
+            )));
         }
+
+        // Run the wrapper's pre-eval so `(* :background)` / `(* :foreground)` bound by a
+        // `:-with` theme wrapper become the document's page colors directly.
+        let mut body_env = env.clone();
+        body_env.merge_macros(&mac.def_env);
+        for pre in &mac.pre_eval {
+            if let Expr::List(items) = pre {
+                match head_name(items) {
+                    Some("def") => register_def(items, &mut body_env)?,
+                    Some("clear-namespace") => apply_clear_namespace(&items[1..], &mut body_env)?,
+                    Some("*") => {
+                        let _ = eval_dynamic(&items[1..], &mut body_env, 1)?;
+                    }
+                    _ => {
+                        let _ = eval_expr(pre, &mut body_env, 1)?;
+                    }
+                }
+            }
+        }
+
+        let page_background = extract_root_color(&body_env, "background");
+        let page_foreground = extract_root_color(&body_env, "foreground");
+        let page_font = extract_root_value(&body_env, "font");
+        let page_font_size = extract_root_value(&body_env, "font-size");
+
         if !content_exprs.is_empty() {
             let arg = if content_exprs.len() == 1 {
                 content_exprs.into_iter().next().unwrap()
             } else {
                 Expr::List(content_exprs)
             };
-            let wrapped = Expr::List(vec![Expr::Sym(clean.to_string()), arg]);
-            match eval_expr(&wrapped, &mut env, 0)? {
+            let mut mac_exec_env = mac.def_env.clone();
+            mac_exec_env.dynamics = body_env.dynamics.clone();
+            let param = &mac.params[0];
+            if param != "_" {
+                mac_exec_env.params.insert(
+                    param.clone(),
+                    Arc::new(Thunk {
+                        expr: arg,
+                        env: body_env,
+                    }),
+                );
+            }
+            match eval_expr(&mac.body, &mut mac_exec_env, 1)? {
                 EvalResult::Metadata(m) => metadata.extend(m),
                 EvalResult::Nodes(ns) => body.extend(ns),
                 EvalResult::Val(v) => body.push(Node::Text(v.as_str_lossy())),
                 EvalResult::Empty => {}
             }
         }
-        return Ok(Document { metadata, body });
+        return Ok(Document {
+            metadata,
+            page_background,
+            page_foreground,
+            page_font,
+            page_font_size,
+            body,
+        });
     }
 
     for expr in exprs {
@@ -208,7 +272,19 @@ pub fn eval_document_with(
         }
     }
 
-    Ok(Document { metadata, body })
+    let page_background = extract_root_color(&env, "background");
+    let page_foreground = extract_root_color(&env, "foreground");
+    let page_font = extract_root_value(&env, "font");
+    let page_font_size = extract_root_value(&env, "font-size");
+
+    Ok(Document {
+        metadata,
+        page_background,
+        page_foreground,
+        page_font,
+        page_font_size,
+        body,
+    })
 }
 
 fn head_name(items: &[Expr]) -> Option<&str> {
@@ -633,10 +709,10 @@ fn eval_builtin(
                 content,
             }]))
         }
-        "color" => {
+        "foreground" => {
             let first = args
                 .first()
-                .ok_or_else(|| err("color requires a (# hex) argument"))?;
+                .ok_or_else(|| err("foreground requires a (# hex) argument"))?;
             let val = eval_value(first, env, depth + 1)?;
             let hex = match val {
                 Value::Color(c) => c,
@@ -646,7 +722,22 @@ fn eval_builtin(
                     .to_string(),
             };
             let children = eval_children(&args[1..], env, depth)?;
-            Ok(EvalResult::Nodes(vec![Node::Color { hex, children }]))
+            Ok(EvalResult::Nodes(vec![Node::Foreground { hex, children }]))
+        }
+        "background" => {
+            let first = args
+                .first()
+                .ok_or_else(|| err("background requires a (# hex) argument"))?;
+            let val = eval_value(first, env, depth + 1)?;
+            let hex = match val {
+                Value::Color(c) => c,
+                other => other
+                    .as_str_lossy()
+                    .trim_start_matches('#')
+                    .to_string(),
+            };
+            let children = eval_children(&args[1..], env, depth)?;
+            Ok(EvalResult::Nodes(vec![Node::Background { hex, children }]))
         }
         "font" => {
             let first = args
@@ -848,7 +939,8 @@ fn collect_plain_text(node: &Node, out: &mut String) {
         | Node::Bold(ns)
         | Node::Strikethrough(ns)
         | Node::Literal(ns)
-        | Node::Color { children: ns, .. }
+        | Node::Foreground { children: ns, .. }
+        | Node::Background { children: ns, .. }
         | Node::Font { children: ns, .. }
         | Node::FontSize { children: ns, .. }
         | Node::UnorderedList(ns)
@@ -875,9 +967,9 @@ mod tests {
         let src = r#"
         (def :gruvbox (input)
           ((def :heading (level body) ()
-             (heading :level (color (# 458899) :body)))
+             (heading :level (foreground (# 458899) :body)))
            (def :italic (body) ()
-             (italic (color (# 345678) :body))))
+             (italic (foreground (# 345678) :body))))
           (input))
 
         (metadata :-title [Test] :-created-at (= 2026-12-27))
@@ -894,9 +986,9 @@ mod tests {
             doc.body,
             vec![Node::Heading {
                 level: 1,
-                children: vec![Node::Color {
+                children: vec![Node::Foreground {
                     hex: "458899".into(),
-                    children: vec![Node::Italic(vec![Node::Color {
+                    children: vec![Node::Italic(vec![Node::Foreground {
                         hex: "345678".into(),
                         children: vec![Node::Text("Hello".into())],
                     }])],
@@ -910,7 +1002,7 @@ mod tests {
         let src = r#"
         (* :heading-color (# 458588))
         (def :heading (level body) ()
-          (heading :level (color (* :heading-color) :body)))
+          (heading :level (foreground (* :heading-color) :body)))
         (def :dark (input)
           ((* :heading-color (# 83a598)))
           (input))
@@ -925,27 +1017,57 @@ mod tests {
             vec![
                 Node::Heading {
                     level: 1,
-                    children: vec![Node::Color {
+                    children: vec![Node::Foreground {
                         hex: "458588".into(),
                         children: vec![Node::Text("Light".into())],
                     }],
                 },
                 Node::Heading {
                     level: 1,
-                    children: vec![Node::Color {
+                    children: vec![Node::Foreground {
                         hex: "83a598".into(),
                         children: vec![Node::Text("Dark".into())],
                     }],
                 },
                 Node::Heading {
                     level: 1,
-                    children: vec![Node::Color {
+                    children: vec![Node::Foreground {
                         hex: "458588".into(),
                         children: vec![Node::Text("Light again".into())],
                     }],
                 },
             ]
         );
+    }
+
+    #[test]
+    fn root_background_and_foreground_do_not_leak_from_nested_scopes() {
+        let src = r#"
+        (* :background (# fbf1c7))
+        (* :foreground (# 3c3836))
+        (* :font [serif])
+        (* :font-size (+ 1))
+        (def :dark (input)
+          ((* :background (# 282828))
+           (* :foreground (# ebdbb2))
+           (* :font [monospace])
+           (* :font-size (+ 1.25)))
+          (background (* :background) (foreground (* :foreground) (input))))
+
+        (text [normal])
+        (dark (text [inline dark]))
+        "#;
+        let doc = eval_document_str(src, Env::new()).unwrap();
+        assert_eq!(doc.page_background.as_deref(), Some("fbf1c7"));
+        assert_eq!(doc.page_foreground.as_deref(), Some("3c3836"));
+        assert_eq!(doc.page_font.as_deref(), Some("serif"));
+        assert_eq!(doc.page_font_size.as_deref(), Some("1"));
+
+        let wrapped = eval_document_str_with(src, Env::new(), Some("dark")).unwrap();
+        assert_eq!(wrapped.page_background.as_deref(), Some("282828"));
+        assert_eq!(wrapped.page_foreground.as_deref(), Some("ebdbb2"));
+        assert_eq!(wrapped.page_font.as_deref(), Some("monospace"));
+        assert_eq!(wrapped.page_font_size.as_deref(), Some("1.25"));
     }
 
     #[test]

@@ -11,7 +11,17 @@ struct SgrState {
     strike: bool,
     underline: bool,
     fg: Option<(u8, u8, u8)>,
+    bg: Option<(u8, u8, u8)>,
     bg_code: bool,
+}
+
+fn is_light_rgb((r, g, b): (u8, u8, u8)) -> bool {
+    (r as u32) * 299 + (g as u32) * 587 + (b as u32) * 114 > 128_000
+}
+
+fn shift_rgb((r, g, b): (u8, u8, u8), delta: i16) -> (u8, u8, u8) {
+    let apply = |c: u8| -> u8 { (c as i16 + delta).clamp(0, 255) as u8 };
+    (apply(r), apply(g), apply(b))
 }
 
 impl SgrState {
@@ -33,7 +43,18 @@ impl SgrState {
             codes.push(format!("38;2;{r};{g};{b}"));
         }
         if self.bg_code {
-            codes.push("48;5;237".to_string());
+            if let Some(bg) = self.bg {
+                let shifted = if is_light_rgb(bg) {
+                    shift_rgb(bg, -24)
+                } else {
+                    shift_rgb(bg, 24)
+                };
+                codes.push(format!("48;2;{};{};{}", shifted.0, shifted.1, shifted.2));
+            } else {
+                codes.push("48;5;237".to_string());
+            }
+        } else if let Some((r, g, b)) = self.bg {
+            codes.push(format!("48;2;{r};{g};{b}"));
         }
         format!("\x1b[{}m", codes.join(";"))
     }
@@ -54,6 +75,16 @@ fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     } else {
         None
     }
+}
+
+/// Format an SGR sequence that sets the given page background/foreground colors.
+pub fn page_base_sgr(bg: Option<(u8, u8, u8)>, fg: Option<(u8, u8, u8)>) -> String {
+    let s = SgrState {
+        bg,
+        fg,
+        ..Default::default()
+    };
+    s.to_ansi()
 }
 
 /// Count display columns ignoring ANSI CSI escape sequences.
@@ -79,6 +110,8 @@ pub struct AnsiPage {
     pub rendered: String,
     /// `(link_number, raw_target_path_or_url, is_internal_seshao)`
     pub links: Vec<(usize, String, bool)>,
+    pub page_bg: Option<(u8, u8, u8)>,
+    pub page_fg: Option<(u8, u8, u8)>,
 }
 
 struct AnsiCtx<'a> {
@@ -86,40 +119,50 @@ struct AnsiCtx<'a> {
     base_url: &'a str,
     out: String,
     cur_line: String,
+    base_sgr: SgrState,
     sgr_stack: Vec<SgrState>,
     refs: Vec<(usize, String, String, bool)>,
     notes: Vec<String>,
     skip_first_h1: Option<String>,
     has_output: bool,
+    last_was_blank: bool,
 }
 
 impl<'a> AnsiCtx<'a> {
     fn cur_sgr(&self) -> SgrState {
-        self.sgr_stack.last().cloned().unwrap_or_default()
+        self.sgr_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| self.base_sgr.clone())
+    }
+
+    fn base_code(&self) -> String {
+        self.base_sgr.to_ansi()
     }
 
     fn apply_sgr(&mut self, buf: &mut String) {
-        let s = self.cur_sgr();
-        if s == SgrState::default() {
-            buf.push_str("\x1b[0m");
-        } else {
-            buf.push_str(&s.to_ansi());
-        }
+        buf.push_str(&self.cur_sgr().to_ansi());
     }
 
     fn ensure_blank_line(&mut self) {
-        if self.has_output && !self.out.ends_with("\r\n\r\n") {
-            if !self.out.ends_with("\r\n") {
-                self.out.push_str("\r\n");
-            }
-            self.out.push_str("\r\n");
+        if self.has_output && !self.last_was_blank {
+            self.push_line("");
         }
     }
 
     fn push_line(&mut self, line: &str) {
-        self.out.push_str(line);
-        self.out.push_str("\x1b[0m\r\n");
+        let base = self.base_code();
+        if self.base_sgr.bg.is_some() {
+            self.out.push_str(&base);
+            self.out.push_str(line);
+            self.out.push_str(&base);
+            self.out.push_str("\x1b[K\x1b[0m\r\n");
+        } else {
+            self.out.push_str(line);
+            self.out.push_str("\x1b[0m\r\n");
+        }
         self.has_output = true;
+        self.last_was_blank = visible_len(line) == 0;
     }
 
     fn flush_paragraph(&mut self) {
@@ -158,10 +201,21 @@ impl<'a> AnsiCtx<'a> {
                 | Node::Font { children: ns, .. }
                 | Node::FontSize { children: ns, .. }
                 | Node::Unknown { children: ns, .. } => self.render_inline(ns, buf),
-                Node::Color { hex, children } => {
+                Node::Foreground { hex, children } => {
                     let mut next = self.cur_sgr();
                     if let Some(rgb) = parse_hex_rgb(hex) {
                         next.fg = Some(rgb);
+                    }
+                    self.sgr_stack.push(next);
+                    self.apply_sgr(buf);
+                    self.render_inline(children, buf);
+                    self.sgr_stack.pop();
+                    self.apply_sgr(buf);
+                }
+                Node::Background { hex, children } => {
+                    let mut next = self.cur_sgr();
+                    if let Some(rgb) = parse_hex_rgb(hex) {
+                        next.bg = Some(rgb);
                     }
                     self.sgr_stack.push(next);
                     self.apply_sgr(buf);
@@ -278,6 +332,7 @@ impl<'a> AnsiCtx<'a> {
         self.flush_paragraph();
         self.ensure_blank_line();
 
+        let base = self.base_code();
         let lines: Vec<&str> = content.lines().collect();
         let label = lang
             .filter(|l| !l.is_empty())
@@ -289,18 +344,24 @@ impl<'a> AnsiCtx<'a> {
         let total = inner + 2;
 
         let top = if label.is_empty() {
-            format!("  \x1b[2m╭{}╮\x1b[0m", "─".repeat(total))
+            format!("  \x1b[2m╭{}╮{base}", "─".repeat(total))
         } else {
             let dashes = total.saturating_sub(label.chars().count() + 2);
-            format!("  \x1b[2m╭──\x1b[0m\x1b[1m{label}\x1b[0m\x1b[2m{}╮\x1b[0m", "─".repeat(dashes))
+            format!(
+                "  \x1b[2m╭──{base}\x1b[1m{label}{base}\x1b[2m{}╮{base}",
+                "─".repeat(dashes)
+            )
         };
         self.push_line(&top);
 
         for raw in lines {
             let pad = inner.saturating_sub(raw.chars().count());
-            self.push_line(&format!("  \x1b[2m│\x1b[0m {raw}{} \x1b[2m│\x1b[0m", " ".repeat(pad)));
+            self.push_line(&format!(
+                "  \x1b[2m│{base} {raw}{} \x1b[2m│{base}",
+                " ".repeat(pad)
+            ));
         }
-        self.push_line(&format!("  \x1b[2m╰{}╯\x1b[0m", "─".repeat(total)));
+        self.push_line(&format!("  \x1b[2m╰{}╯{base}", "─".repeat(total)));
     }
 
     fn render_table(&mut self, rows: &[TableRow]) {
@@ -310,6 +371,7 @@ impl<'a> AnsiCtx<'a> {
         self.flush_paragraph();
         self.ensure_blank_line();
 
+        let base = self.base_code();
         let num_cols = rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
         if num_cols == 0 {
             return;
@@ -339,19 +401,20 @@ impl<'a> AnsiCtx<'a> {
                 s.push_str(&"─".repeat(*w + 2));
             }
             s.push_str(r);
-            s.push_str("\x1b[0m");
+            s.push_str(&base);
             s
         };
 
         self.push_line(&border("┌", "┬", "┐"));
         for (is_header, cells) in &text_rows {
-            let mut line = String::from("  \x1b[2m│\x1b[0m");
+            let mut line = String::from("  \x1b[2m│");
+            line.push_str(&base);
             for (i, c) in cells.iter().enumerate() {
                 let pad = widths[i].saturating_sub(c.chars().count());
                 if *is_header {
-                    line.push_str(&format!(" \x1b[1m{c}\x1b[0m{} \x1b[2m│\x1b[0m", " ".repeat(pad)));
+                    line.push_str(&format!(" \x1b[1m{c}{base}{} \x1b[2m│{base}", " ".repeat(pad)));
                 } else {
-                    line.push_str(&format!(" {c}{} \x1b[2m│\x1b[0m", " ".repeat(pad)));
+                    line.push_str(&format!(" {c}{} \x1b[2m│{base}", " ".repeat(pad)));
                 }
             }
             self.push_line(&line);
@@ -416,6 +479,7 @@ impl<'a> AnsiCtx<'a> {
                 self.skip_first_h1 = None;
                 self.ensure_blank_line();
 
+                let base = self.base_code();
                 let mut styled = String::new();
                 let mut next = self.cur_sgr();
                 next.bold = true;
@@ -423,13 +487,13 @@ impl<'a> AnsiCtx<'a> {
                 self.apply_sgr(&mut styled);
                 self.render_inline(children, &mut styled);
                 self.sgr_stack.pop();
-                styled.push_str("\x1b[0m");
+                styled.push_str(&base);
 
                 let len = visible_len(&styled).min(MAX_WIDTH);
                 self.push_line(&styled);
                 match (*level).clamp(1, 6) {
-                    1 => self.push_line(&format!("\x1b[2m{}\x1b[0m", "═".repeat(len))),
-                    2 => self.push_line(&format!("\x1b[2m{}\x1b[0m", "─".repeat(len))),
+                    1 => self.push_line(&format!("\x1b[2m{}{base}", "═".repeat(len))),
+                    2 => self.push_line(&format!("\x1b[2m{}{base}", "─".repeat(len))),
                     _ => {}
                 }
                 self.push_line("");
@@ -437,6 +501,7 @@ impl<'a> AnsiCtx<'a> {
             Node::Quote(children) => {
                 self.flush_paragraph();
                 self.ensure_blank_line();
+                let base = self.base_code();
                 let mut rendered = String::new();
                 let mut next = self.cur_sgr();
                 next.italic = true;
@@ -444,9 +509,10 @@ impl<'a> AnsiCtx<'a> {
                 self.apply_sgr(&mut rendered);
                 self.render_inline(children, &mut rendered);
                 self.sgr_stack.pop();
-                rendered.push_str("\x1b[0m");
+                rendered.push_str(&base);
+                let gutter = format!("  \x1b[2m│{base} ");
                 for part in rendered.split('\n') {
-                    for wrapped in wrap_ansi(part.trim(), MAX_WIDTH, "  \x1b[2m│\x1b[0m ", "  \x1b[2m│\x1b[0m ") {
+                    for wrapped in wrap_ansi(part.trim(), MAX_WIDTH, &gutter, &gutter) {
                         self.push_line(&wrapped);
                     }
                 }
@@ -454,9 +520,14 @@ impl<'a> AnsiCtx<'a> {
             Node::Line => {
                 self.flush_paragraph();
                 self.ensure_blank_line();
-                self.push_line(&format!("  \x1b[2m{}\x1b[0m", "─".repeat(MAX_WIDTH.saturating_sub(4))));
+                let base = self.base_code();
+                self.push_line(&format!(
+                    "  \x1b[2m{}{base}",
+                    "─".repeat(MAX_WIDTH.saturating_sub(4))
+                ));
             }
-            Node::Color { .. }
+            Node::Foreground { .. }
+            | Node::Background { .. }
             | Node::Bold(_)
             | Node::Italic(_)
             | Node::Strikethrough(_)
@@ -480,12 +551,15 @@ impl<'a> AnsiCtx<'a> {
             Node::Table(rows) => self.render_table(rows),
             Node::CustomLogic { id, .. } => {
                 self.flush_paragraph();
-                if let Some(text) = self.cfg.resolve_custom_logic("ansi", id)
+                if let Some(text) = self
+                    .cfg
+                    .resolve_custom_logic("ansi", id)
                     .or_else(|| self.cfg.resolve_custom_logic("text", id))
                 {
+                    let base = self.base_code();
                     self.ensure_blank_line();
                     for line in text.lines() {
-                        self.push_line(&format!("  \x1b[2m│\x1b[0m {line}"));
+                        self.push_line(&format!("  \x1b[2m│{base} {line}"));
                     }
                 }
             }
@@ -537,19 +611,30 @@ pub fn render_document(doc: &Document, cfg: &Config, base_url: &str) -> String {
 
 pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
     let title = doc.title();
+    let page_bg = doc.page_background.as_deref().and_then(parse_hex_rgb);
+    let page_fg = doc.page_foreground.as_deref().and_then(parse_hex_rgb);
+    let base_sgr = SgrState {
+        bg: page_bg,
+        fg: page_fg,
+        ..Default::default()
+    };
+
     let mut ctx = AnsiCtx {
         cfg,
         base_url,
         out: String::new(),
         cur_line: String::new(),
+        base_sgr,
         sgr_stack: Vec::new(),
         refs: Vec::new(),
         notes: Vec::new(),
         skip_first_h1: title.clone(),
         has_output: false,
+        last_was_blank: false,
     };
 
     if let Some(t) = &title {
+        let base = ctx.base_code();
         let mut meta = Vec::new();
         if let Some(a) = doc.metadata.get("author") {
             meta.push(format!("By {}", a.as_str_lossy()));
@@ -558,31 +643,32 @@ pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
             meta.push(d.as_str_lossy());
         }
         let inner = MAX_WIDTH - 4;
-        ctx.push_line(&format!("\x1b[2m╭{}╮\x1b[0m", "─".repeat(inner + 2)));
+        ctx.push_line(&format!("\x1b[2m╭{}╮{base}", "─".repeat(inner + 2)));
         let pad_t = inner.saturating_sub(t.chars().count());
         ctx.push_line(&format!(
-            "\x1b[2m│\x1b[0m \x1b[1m{t}\x1b[0m{} \x1b[2m│\x1b[0m",
+            "\x1b[2m│{base} \x1b[1m{t}{base}{} \x1b[2m│{base}",
             " ".repeat(pad_t)
         ));
         if !meta.is_empty() {
             let m = meta.join("  ·  ");
             let pad_m = inner.saturating_sub(m.chars().count());
             ctx.push_line(&format!(
-                "\x1b[2m│\x1b[0m \x1b[2m{m}\x1b[0m{} \x1b[2m│\x1b[0m",
+                "\x1b[2m│{base} \x1b[2m{m}{base}{} \x1b[2m│{base}",
                 " ".repeat(pad_m)
             ));
         }
-        ctx.push_line(&format!("\x1b[2m╰{}╯\x1b[0m", "─".repeat(inner + 2)));
+        ctx.push_line(&format!("\x1b[2m╰{}╯{base}", "─".repeat(inner + 2)));
     }
 
     ctx.render_nodes(&doc.body);
     ctx.flush_paragraph();
 
     let mut links = Vec::new();
+    let base = ctx.base_code();
     if !ctx.refs.is_empty() {
         ctx.ensure_blank_line();
-        ctx.push_line("\x1b[1mReferences\x1b[0m");
-        ctx.push_line("\x1b[2m──────────\x1b[0m");
+        ctx.push_line(&format!("\x1b[1mReferences{base}"));
+        ctx.push_line(&format!("\x1b[2m──────────{base}"));
         let refs = std::mem::take(&mut ctx.refs);
         for (n, uri, label, is_internal) in refs {
             let display_uri = if is_internal {
@@ -591,7 +677,7 @@ pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
                 uri.clone()
             };
             links.push((n, uri, is_internal));
-            let pfx = format!("  \x1b[2m[{n}]\x1b[0m ");
+            let pfx = format!("  \x1b[2m[{n}]{base} ");
             let cont = " ".repeat(visible_len(&pfx));
             for wrapped in wrap_lines(
                 &format!("{label}: {display_uri}"),
@@ -608,11 +694,11 @@ pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
 
     if !ctx.notes.is_empty() {
         ctx.ensure_blank_line();
-        ctx.push_line("\x1b[1mNotes\x1b[0m");
-        ctx.push_line("\x1b[2m─────\x1b[0m");
+        ctx.push_line(&format!("\x1b[1mNotes{base}"));
+        ctx.push_line(&format!("\x1b[2m─────{base}"));
         let notes = std::mem::take(&mut ctx.notes);
         for (i, note) in notes.iter().enumerate() {
-            let pfx = format!("  \x1b[2m[^{}]\x1b[0m ", i + 1);
+            let pfx = format!("  \x1b[2m[^{}]{base} ", i + 1);
             let cont = " ".repeat(visible_len(&pfx));
             for (li, line) in wrap_lines(note, MAX_WIDTH.saturating_sub(visible_len(&pfx)).max(20))
                 .iter()
@@ -627,17 +713,62 @@ pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
     AnsiPage {
         rendered: ctx.out,
         links,
+        page_bg,
+        page_fg,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::CustomLogicConfig;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
     #[test]
     fn parses_hex_rgb_and_tracks_visible_len() {
         assert_eq!(parse_hex_rgb("83a598"), Some((0x83, 0xa5, 0x98)));
         assert_eq!(parse_hex_rgb("#fff"), Some((255, 255, 255)));
         assert_eq!(visible_len("\x1b[38;2;131;165;152mHello\x1b[0m"), 5);
+    }
+
+    #[test]
+    fn uses_document_page_background_and_foreground_with_sgr_el() {
+        let doc = Document {
+            metadata: BTreeMap::new(),
+            page_background: Some("fbf1c7".to_string()),
+            page_foreground: Some("3c3836".to_string()),
+            page_font: None,
+            page_font_size: None,
+            body: vec![
+                Node::Text("Hello ".to_string()),
+                Node::Literal(vec![Node::Text("code".to_string())]),
+            ],
+        };
+        let cfg = Config {
+            content_root: PathBuf::from("."),
+            http_socket: None,
+            gopher_socket: None,
+            finger_socket: None,
+            spartan_socket: None,
+            gemini_socket: None,
+            ansi_socket: None,
+            ssh_socket: None,
+            gemini_cert: None,
+            gemini_key: None,
+            ssh_host_key: None,
+            site_title: "Test".to_string(),
+            public_host: None,
+            seshao_prefix: "/s".to_string(),
+            custom_logic: CustomLogicConfig::default(),
+        };
+        let page = render_page(&doc, &cfg, "tcp://127.0.0.1:2323");
+        assert_eq!(page.page_bg, Some((0xfb, 0xf1, 0xc7)));
+        assert_eq!(page.page_fg, Some((0x3c, 0x38, 0x36)));
+        assert!(page.rendered.contains("48;2;251;241;199"));
+        assert!(page.rendered.contains("38;2;60;56;54"));
+        assert!(page.rendered.contains("\x1b[K\x1b[0m\r\n"));
+        // Inline code on light bg uses a subtly darkened tint, not dark-gray 48;5;237.
+        assert!(!page.rendered.contains("48;5;237"));
     }
 }

@@ -28,7 +28,7 @@ Evaluation is static macro expansion with no control flow. It produces a core AS
 3. `body`: a single form expression (or grouped expression).
 4. **Outer-scope-until-done (lexical macros):** `:name` is not visible inside its own definition. References to `:name` (and other macros) inside `body` resolve lexically from where `def` was defined, preventing self-recursion and mutual-recursion cycles while allowing nested shadowing/wrapping.
 5. **Non-eager substitution:** Arguments passed to a user-defined form are not eagerly evaluated beforehand. When `:param` (or `(param)`) is expanded inside `body`, the argument AST is evaluated inside the active extended environment.
-6. **Dynamic value slots (`*`):** `(* :name value)` binds a dynamically scoped value for deeper evaluation in the current scope; `(* :name)` reads it from the call-site scope (restored automatically when the scope exits). Because `*` holds values rather than macros, it cannot create recursion cycles.
+6. **Dynamic value slots (`*`):** `(* :name value)` binds a dynamically scoped value for deeper evaluation in the current scope; `(* :name)` reads it from the call-site scope (restored automatically when the scope exits). Because `*` holds values rather than macros, it cannot create recursion cycles. Top-level `(* :background (# hex))`, `(* :foreground (# hex))`, `(* :font [...])`, and `(* :font-size (+ size))` (in upstream `.seshao`, top-level document scope, or a `:-with` wrapper's `pre-eval`) set the document's page-level defaults; bindings in smaller scopes only affect those subtrees.
 7. **`:clear-namespace`:** `(clear-namespace)` clears all user-defined macros for deeper evaluation in the current scope, restoring base built-ins. `(clear-namespace :name ...)` removes only the named user macro(s) in the current scope. Neither affects outer or sibling scopes.
 8. **Upstream lookup:** Implementations load `.seshao` dotfiles from the configured content root down to the document's parent directory (closer directories override farther ones). Lookup never escapes the content root. Direct protocol requests for `.seshao` dotfiles are rejected.
 
@@ -58,7 +58,8 @@ Built-in forms define parameter shapes only; rendering semantics belong to each 
 | `:strikethrough` | `(strikethrough content...)` | Deleted/struck text. |
 | `:literal` | `(literal content...)` | Inline preformatted/code text. |
 | `:literal-block` | `(literal-block [:-lang "..."] content...)` | Multi-line preformatted/code block. |
-| `:color` | `(color (# hex) content...)` | Foreground color wrapper. |
+| `:foreground` | `(foreground (# hex) content...)` | Foreground color wrapper for an element/subtree (unwrapped in non-color protocols). |
+| `:background` | `(background (# hex) content...)` | Background color wrapper for an element/subtree (unwrapped in non-color protocols). |
 | `:font` | `(font "family" content...)` | Font family wrapper. |
 | `:font-size` | `(font-size (+ size) content...)` | Font size wrapper (emitted in `rem` for HTML; unwrapped in plain-text protocols). |
 | `:ul` | `(ul item...)` | Unordered list; each direct child is one item. Multi-node items use `(...)` grouping. |

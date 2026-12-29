@@ -7,19 +7,23 @@
   (text :input))
 
 @ Dynamically scoped color slots (Common Lisp special-variable style).
+@ Top-level `:background` / `:foreground` set the page canvas (in `.seshao`,
+@ top-level document scope, or a `:-with` wrapper's pre-eval).
+(* :background (# fbf1c7))
+(* :foreground (# 3c3836))
 (* :heading-color (# 458588))
 (* :italic-color (# b57614))
 (* :bold-color (# cc241d))
 
 @ Single canonical lexical definitions reading the dynamic color slots.
 (def :heading (level body) ()
-  (heading :level (color (* :heading-color) :body)))
+  (heading :level (foreground (* :heading-color) :body)))
 
 (def :italic (body) ()
-  (italic (color (* :italic-color) :body)))
+  (italic (foreground (* :italic-color) :body)))
 
 (def :bold (body) ()
-  (bold (color (* :bold-color) :body)))
+  (bold (foreground (* :bold-color) :body)))
 
 @ Reusable theme-switcher link bar for any page (pass its :-seshao path).
 (def :theme-links (target) ()
@@ -33,19 +37,30 @@
     (line)))
 
 @ Theme wrappers usable via `:-with :dark`, `:-with :light`, `:-with :large`.
+@ When used via `:-with`, pre-eval sets the page colors directly; when used
+@ inline on a snippet, the `background`/`foreground` forms color that subtree.
 (def :dark (input)
-  ((* :heading-color (# 83a598))
+  ((* :background (# 282828))
+   (* :foreground (# ebdbb2))
+   (* :heading-color (# 83a598))
    (* :italic-color (# fabd2f))
    (* :bold-color (# fb4934)))
-  ((custom-logic :theme-dark)
-   (input)))
+  (background (* :background)
+    (foreground (* :foreground)
+      ((custom-logic :theme-dark)
+       (input)))))
 
 (def :light (input)
-  ((* :heading-color (# 458588))
+  ((* :background (# fbf1c7))
+   (* :foreground (# 3c3836))
+   (* :heading-color (# 458588))
    (* :italic-color (# b57614))
    (* :bold-color (# cc241d)))
-  ((custom-logic :theme-light)
-   (input)))
+  (background (* :background)
+    (foreground (* :foreground)
+      ((custom-logic :theme-light)
+       (input)))))
 
-(def :large (input) ()
-  (font-size (+ 1.25) :input))
+(def :large (input)
+  ((* :font-size (+ 1.25)))
+  (input))

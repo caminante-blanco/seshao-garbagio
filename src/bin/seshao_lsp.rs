@@ -69,19 +69,24 @@ const BUILTINS: &[BuiltinDoc] = &[
         doc: "Preformatted multi-line code block.",
     },
     BuiltinDoc {
-        name: "color",
-        signature: "(color (# hex) content...)",
-        doc: "Foreground color wrapper (unwrapped in non-color protocols).",
+        name: "foreground",
+        signature: "(foreground (# hex) content...)",
+        doc: "Foreground color wrapper for a subtree (unwrapped in non-color protocols). Top-level (* :foreground (# hex)) sets the page foreground.",
+    },
+    BuiltinDoc {
+        name: "background",
+        signature: "(background (# hex) content...)",
+        doc: "Background color wrapper for a subtree (unwrapped in non-color protocols). Top-level (* :background (# hex)) sets the page background.",
     },
     BuiltinDoc {
         name: "font",
         signature: "(font \"family\" content...)",
-        doc: "Font family wrapper.",
+        doc: "Font family wrapper for a subtree. Top-level (* :font \"family\") sets the document default font.",
     },
     BuiltinDoc {
         name: "font-size",
         signature: "(font-size (+ size) content...)",
-        doc: "Font size wrapper (emitted in rem for HTML; unwrapped elsewhere).",
+        doc: "Font size wrapper for a subtree (emitted in rem for HTML; unwrapped elsewhere). Top-level (* :font-size (+ size)) sets the document base font size.",
     },
     BuiltinDoc {
         name: "ul",

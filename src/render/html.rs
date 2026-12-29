@@ -129,13 +129,36 @@ impl<'a> HtmlCtx<'a> {
                     }
                 }
             }
-            Node::Color { hex, children } => {
+            Node::Foreground { hex, children } => {
                 if allow_para && !has_block_child(children) {
                     self.open_p(out);
                 }
                 out.push_str(&format!("<span style=\"color: #{}\">", escape_attr(hex)));
                 self.render_nodes(children, out, allow_para && has_block_child(children));
                 out.push_str("</span>");
+            }
+            Node::Background { hex, children } => {
+                let is_block = has_block_child(children);
+                if is_block {
+                    self.close_p(out);
+                    out.push_str(&format!(
+                        "<div style=\"background-color: #{}\">\n",
+                        escape_attr(hex)
+                    ));
+                    self.render_nodes(children, out, allow_para);
+                    self.close_p(out);
+                    out.push_str("</div>\n");
+                } else {
+                    if allow_para {
+                        self.open_p(out);
+                    }
+                    out.push_str(&format!(
+                        "<span style=\"background-color: #{}\">",
+                        escape_attr(hex)
+                    ));
+                    self.render_nodes(children, out, false);
+                    out.push_str("</span>");
+                }
             }
             Node::Font { family, children } => {
                 if allow_para && !has_block_child(children) {
@@ -253,19 +276,23 @@ impl<'a> HtmlCtx<'a> {
 }
 
 fn has_block_child(nodes: &[Node]) -> bool {
-    nodes.iter().any(|n| {
-        matches!(
-            n,
-            Node::Section { .. }
-                | Node::Heading { .. }
-                | Node::Quote(_)
-                | Node::Line
-                | Node::LiteralBlock { .. }
-                | Node::UnorderedList(_)
-                | Node::OrderedList(_)
-                | Node::Table(_)
-                | Node::CustomLogic { .. }
-        )
+    nodes.iter().any(|n| match n {
+        Node::Section { .. }
+        | Node::Heading { .. }
+        | Node::Quote(_)
+        | Node::Line
+        | Node::LiteralBlock { .. }
+        | Node::UnorderedList(_)
+        | Node::OrderedList(_)
+        | Node::Table(_)
+        | Node::CustomLogic { .. } => true,
+        Node::Group(ns)
+        | Node::Foreground { children: ns, .. }
+        | Node::Background { children: ns, .. }
+        | Node::Font { children: ns, .. }
+        | Node::FontSize { children: ns, .. }
+        | Node::Unknown { children: ns, .. } => has_block_child(ns),
+        _ => false,
     })
 }
 
@@ -281,6 +308,28 @@ pub fn render_document(doc: &Document, cfg: &Config) -> String {
             escape_attr(k),
             escape_attr(&v.as_str_lossy())
         ));
+    }
+
+    let page_bg = doc.page_background.as_deref();
+    let page_fg = doc.page_foreground.as_deref();
+    let page_font = doc.page_font.as_deref();
+    let page_font_size = doc.page_font_size.as_deref();
+    let mut page_theme_css = String::new();
+    if page_bg.is_some() || page_fg.is_some() || page_font.is_some() || page_font_size.is_some() {
+        page_theme_css.push_str("    body {");
+        if let Some(bg) = page_bg {
+            page_theme_css.push_str(&format!(" background-color: #{};", escape_attr(bg)));
+        }
+        if let Some(fg) = page_fg {
+            page_theme_css.push_str(&format!(" color: #{};", escape_attr(fg)));
+        }
+        if let Some(font) = page_font {
+            page_theme_css.push_str(&format!(" font-family: {};", escape_attr(font)));
+        }
+        if let Some(size) = page_font_size {
+            page_theme_css.push_str(&format!(" font-size: {}rem;", escape_attr(size)));
+        }
+        page_theme_css.push_str(" }\n");
     }
 
     let mut ctx = HtmlCtx {
@@ -305,9 +354,10 @@ pub fn render_document(doc: &Document, cfg: &Config) -> String {
     }
 
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>{}</title>\n{}  <style>\n    body {{ max-width: 72ch; margin: 2rem auto; padding: 0 1rem; font-family: system-ui, sans-serif; line-height: 1.55; }}\n    pre {{ background: #f4f4f4; padding: 0.75rem; overflow-x: auto; }}\n    blockquote {{ border-left: 3px solid #999; margin-left: 0; padding-left: 1rem; color: #555; }}\n    table {{ border-collapse: collapse; margin: 1rem 0; }}\n    th, td {{ border: 1px solid #ccc; padding: 0.35rem 0.6rem; }}\n  </style>\n</head>\n<body>\n{}\n</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>{}</title>\n{}  <style>\n    body {{ max-width: 72ch; margin: 2rem auto; padding: 0 1rem; font-family: system-ui, sans-serif; line-height: 1.55; }}\n{}    pre {{ background: #f4f4f4; padding: 0.75rem; overflow-x: auto; }}\n    blockquote {{ border-left: 3px solid #999; margin-left: 0; padding-left: 1rem; color: #555; }}\n    table {{ border-collapse: collapse; margin: 1rem 0; }}\n    th, td {{ border: 1px solid #ccc; padding: 0.35rem 0.6rem; }}\n  </style>\n</head>\n<body>\n{}\n</body>\n</html>\n",
         escape_html(&title),
         meta_tags,
+        page_theme_css,
         body
     )
 }

@@ -13,6 +13,26 @@ pub fn bake_document(doc: &Document) -> String {
         out.push_str(")\n\n");
     }
 
+    if let Some(bg) = &doc.page_background {
+        out.push_str(&format!("(* :background (# {bg}))\n"));
+    }
+    if let Some(fg) = &doc.page_foreground {
+        out.push_str(&format!("(* :foreground (# {fg}))\n"));
+    }
+    if let Some(font) = &doc.page_font {
+        out.push_str(&format!("(* :font [{}])\n", escape_bracket_str(font)));
+    }
+    if let Some(size) = &doc.page_font_size {
+        out.push_str(&format!("(* :font-size (+ {size}))\n"));
+    }
+    if doc.page_background.is_some()
+        || doc.page_foreground.is_some()
+        || doc.page_font.is_some()
+        || doc.page_font_size.is_some()
+    {
+        out.push('\n');
+    }
+
     write_node_slice(&doc.body, &mut out, 0);
     out
 }
@@ -25,7 +45,8 @@ fn is_inline_node(node: &Node) -> bool {
             | Node::Bold(_)
             | Node::Strikethrough(_)
             | Node::Literal(_)
-            | Node::Color { .. }
+            | Node::Foreground { .. }
+            | Node::Background { .. }
             | Node::Font { .. }
             | Node::FontSize { .. }
             | Node::Ref { .. }
@@ -136,8 +157,16 @@ fn write_inline(node: &Node, out: &mut String) {
         Node::Strikethrough(ns) => write_inline_wrap("strikethrough", ns, out),
         Node::Literal(ns) => write_inline_wrap("literal", ns, out),
         Node::Note(ns) => write_inline_wrap("note", ns, out),
-        Node::Color { hex, children } => {
-            out.push_str(&format!("(color (# {hex})"));
+        Node::Foreground { hex, children } => {
+            out.push_str(&format!("(foreground (# {hex})"));
+            for c in children {
+                out.push(' ');
+                write_inline(c, out);
+            }
+            out.push(')');
+        }
+        Node::Background { hex, children } => {
+            out.push_str(&format!("(background (# {hex})"));
             for c in children {
                 out.push(' ');
                 write_inline(c, out);
@@ -338,9 +367,9 @@ mod tests {
         let src = r#"
         (def :gruvbox (input)
           ((def :heading (level body) ()
-             (heading :level (color (# 458588) :body)))
+             (heading :level (foreground (# 458588) :body)))
            (def :italic (body) ()
-             (italic (color (# d79921) :body))))
+             (italic (foreground (# d79921) :body))))
           (input))
 
         (content

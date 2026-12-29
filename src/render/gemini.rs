@@ -75,7 +75,8 @@ impl<'a> GeminiCtx<'a> {
             Node::Italic(ns)
             | Node::Bold(ns)
             | Node::Strikethrough(ns)
-            | Node::Color { children: ns, .. }
+            | Node::Foreground { children: ns, .. }
+            | Node::Background { children: ns, .. }
             | Node::Font { children: ns, .. }
             | Node::FontSize { children: ns, .. }
             | Node::Unknown { children: ns, .. } => self.render_nodes(ns),

@@ -58,6 +58,14 @@ impl Value {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Document {
     pub metadata: BTreeMap<String, Value>,
+    /// Top-level `(* :background)` color (hex without leading `#`), if bound at document root.
+    pub page_background: Option<String>,
+    /// Top-level `(* :foreground)` color (hex without leading `#`), if bound at document root.
+    pub page_foreground: Option<String>,
+    /// Top-level `(* :font)` family, if bound at document root.
+    pub page_font: Option<String>,
+    /// Top-level `(* :font-size)` size (in `rem` for HTML), if bound at document root.
+    pub page_font_size: Option<String>,
     pub body: Vec<Node>,
 }
 
@@ -90,7 +98,11 @@ pub enum Node {
         lang: Option<String>,
         content: String,
     },
-    Color {
+    Foreground {
+        hex: String,
+        children: Vec<Node>,
+    },
+    Background {
         hex: String,
         children: Vec<Node>,
     },

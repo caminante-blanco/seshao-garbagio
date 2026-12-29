@@ -62,19 +62,38 @@ impl SeshaoSshHandler {
         let Some(state) = self.sessions.get_mut(&channel) else {
             return Ok(());
         };
-        let (out, links) = render_ansi_route(&self.cfg, &state.current, &self.base_url);
+        let (out, links, page_bg, page_fg) =
+            render_ansi_route(&self.cfg, &state.current, &self.base_url);
         let max_n = links.len();
         state.links = links;
 
-        let mut frame = String::from("\x1b[2J\x1b[H");
+        let base_sgr = seshao_garbagio::render::ansi::page_base_sgr(page_bg, page_fg);
+        let mut frame = if page_bg.is_some() {
+            format!("{base_sgr}\x1b[2J\x1b[H")
+        } else {
+            "\x1b[0m\x1b[2J\x1b[H".to_string()
+        };
         frame.push_str(&out);
         if let Some(msg) = status_msg {
-            frame.push_str(&format!("\r\n\x1b[33m{msg}\x1b[0m\r\n"));
+            if page_bg.is_some() {
+                frame.push_str(&format!(
+                    "{base_sgr}\x1b[K\r\n{base_sgr}\x1b[33m{msg}{base_sgr}\x1b[K\r\n"
+                ));
+            } else {
+                frame.push_str(&format!("\r\n\x1b[33m{msg}\x1b[0m\r\n"));
+            }
         }
-        frame.push_str(&format!(
-            "\r\n\x1b[2m[{}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m\r\n> ",
-            state.current
-        ));
+        if page_bg.is_some() {
+            frame.push_str(&format!(
+                "{base_sgr}\x1b[K\r\n{base_sgr}\x1b[2m[{}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit{base_sgr}\x1b[K\r\n{base_sgr}> ",
+                state.current
+            ));
+        } else {
+            frame.push_str(&format!(
+                "\r\n\x1b[2m[{}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m\r\n> ",
+                state.current
+            ));
+        }
         session.data(channel, frame.into_bytes())?;
         Ok(())
     }
@@ -89,7 +108,7 @@ impl SeshaoSshHandler {
         let mut status: Option<String> = None;
 
         if cmd.eq_ignore_ascii_case("q") || cmd.eq_ignore_ascii_case("quit") {
-            session.data(channel, b"Bye.\r\n".to_vec())?;
+            session.data(channel, b"\x1b[0mBye.\r\n".to_vec())?;
             session.close(channel)?;
             self.sessions.remove(&channel);
             return Ok(());

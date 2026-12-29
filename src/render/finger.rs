@@ -106,7 +106,8 @@ impl<'a> FingerCtx<'a> {
                 Node::Text(t) => buf.push_str(t),
                 Node::Group(ns)
                 | Node::Section { children: ns, .. }
-                | Node::Color { children: ns, .. }
+                | Node::Foreground { children: ns, .. }
+                | Node::Background { children: ns, .. }
                 | Node::Font { children: ns, .. }
                 | Node::FontSize { children: ns, .. }
                 | Node::Unknown { children: ns, .. } => self.collect_inline(ns, buf),
@@ -395,7 +396,8 @@ impl<'a> FingerCtx<'a> {
                 let text = self.render_inline_str(ns);
                 self.cur_line.push_str(&wrap_marker('`', &text));
             }
-            Node::Color { children: ns, .. }
+            Node::Foreground { children: ns, .. }
+            | Node::Background { children: ns, .. }
             | Node::Font { children: ns, .. }
             | Node::FontSize { children: ns, .. }
             | Node::Unknown { children: ns, .. } => self.render_nodes(ns),

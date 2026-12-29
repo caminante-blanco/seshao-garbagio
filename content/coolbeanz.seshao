@@ -7,6 +7,6 @@
 (theme-links [/coolbeanz])
 
 (heading (+ 1) (text [Life, the Universe, and Everything -- or why Douglas Adams knew what he was doing]))
-(text [Lorem ipsum, several pages of this ]) (italic [but this is extra important]) (text [ and this is normal again ]) (color (# 354536) (text [this is the green part])) (text [ ]) (image :-uri [/here] :-text [Diagram placeholder]) (text [ ]) (ref :-uri [https://google.com/] (text [Google])) (text [ ]) (ref :-seshao [/index] (text [Back home]))
+(text [Lorem ipsum, several pages of this ]) (italic [but this is extra important]) (text [ and this is normal again ]) (foreground (# 354536) (text [this is the green part])) (text [ ]) (image :-uri [/here] :-text [Diagram placeholder]) (text [ ]) (ref :-uri [https://google.com/] (text [Google])) (text [ ]) (ref :-seshao [/index] (text [Back home]))
 (newline)
 (text [So to continue, here is some more cool stuff.])
