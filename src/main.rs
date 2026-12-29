@@ -673,14 +673,14 @@ async fn run_https(
     }
 }
 
-fn sanitize_log(s: &str, max_len: usize) -> String {
+pub(crate) fn sanitize_log(s: &str, max_len: usize) -> String {
     let mut out = String::with_capacity(s.len().min(max_len));
     for ch in s.chars() {
         if out.len() >= max_len {
             out.push_str("...");
             break;
         }
-        if ch.is_control() || ch == '"' {
+        if ch.is_control() || ch == '"' || ch == '\\' {
             out.push('?');
         } else {
             out.push(ch);
@@ -740,6 +740,7 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                             logged_headers.push_str("; ");
                         }
                         if key.eq_ignore_ascii_case("authorization")
+                            || key.eq_ignore_ascii_case("proxy-authorization")
                             || key.eq_ignore_ascii_case("cookie")
                         {
                             logged_headers.push_str(&format!("{}: [redacted]", sanitize_log(key, 64)));
@@ -912,7 +913,7 @@ async fn run_gopher(
     println!("gopher  listening on gopher://{addr}");
     loop {
         let (stream, peer) = listener.accept().await?;
-        println!("proto=gopher ip={} connect", peer.ip().to_canonical());
+        let peer_ip = peer.ip().to_canonical();
         let (Ok(gp), Ok(pp)) = (
             Arc::clone(&global_sem).try_acquire_owned(),
             Arc::clone(&proto_sem).try_acquire_owned(),
@@ -926,7 +927,7 @@ async fn run_gopher(
         let bu = base_url.clone();
         tokio::spawn(async move {
             let _permits = (gp, pp);
-            let _ = handle_gopher(stream, c, sh, h, port, bu).await;
+            let _ = handle_gopher(stream, c, sh, h, port, bu, peer_ip).await;
         });
     }
 }
@@ -938,6 +939,7 @@ async fn handle_gopher(
     host: String,
     port: u16,
     base_url: String,
+    peer_ip: std::net::IpAddr,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut buf = BufReader::new(reader);
@@ -945,10 +947,12 @@ async fn handle_gopher(
         Ok(Some(l)) => l,
         Ok(None) => "/".to_string(),
         Err(_) => {
+            println!("proto=gopher ip={peer_ip} req=\"<bad-request>\"");
             let err = render::gopher::render_error("Bad request", &host, port);
             return write_all_timed(&mut writer, err.as_bytes()).await;
         }
     };
+    println!("proto=gopher ip={peer_ip} req=\"{}\"", sanitize_log(selector.trim(), 256));
     let selector = selector.trim_end_matches(['\r', '\n']).trim();
     let selector = if selector.is_empty() { "/" } else { selector };
     let with_wrapper = extract_with_param(selector);
@@ -1001,7 +1005,7 @@ async fn run_finger(
     println!("finger  listening on finger://{addr}");
     loop {
         let (stream, peer) = listener.accept().await?;
-        println!("proto=finger ip={} connect", peer.ip().to_canonical());
+        let peer_ip = peer.ip().to_canonical();
         let (Ok(gp), Ok(pp)) = (
             Arc::clone(&global_sem).try_acquire_owned(),
             Arc::clone(&proto_sem).try_acquire_owned(),
@@ -1015,7 +1019,7 @@ async fn run_finger(
         let bu = base_url.clone();
         tokio::spawn(async move {
             let _permits = (gp, pp);
-            let _ = handle_finger(stream, c, sh, h, port, bu).await;
+            let _ = handle_finger(stream, c, sh, h, port, bu, peer_ip).await;
         });
     }
 }
@@ -1027,15 +1031,20 @@ async fn handle_finger(
     host: String,
     port: u16,
     base_url: String,
+    peer_ip: std::net::IpAddr,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut buf = BufReader::new(reader);
     let query = match read_line_limited(&mut buf, MAX_REQUEST_LINE_BYTES).await {
         Ok(Some(l)) => l,
         Ok(None) => String::new(),
-        Err(_) => return write_all_timed(&mut writer, b"Bad request.\r\n").await,
+        Err(_) => {
+            println!("proto=finger ip={peer_ip} req=\"<bad-request>\"");
+            return write_all_timed(&mut writer, b"Bad request.\r\n").await;
+        }
     };
     let trimmed = query.trim();
+    println!("proto=finger ip={peer_ip} req=\"{}\"", sanitize_log(trimmed, 256));
     let cleaned = trimmed.strip_prefix("/W").map(str::trim).unwrap_or(trimmed);
     let target_path = if cleaned.is_empty() {
         "/".to_string()
@@ -1106,7 +1115,7 @@ async fn run_spartan(
     println!("spartan listening on spartan://{addr}");
     loop {
         let (stream, peer) = listener.accept().await?;
-        println!("proto=spartan ip={} connect", peer.ip().to_canonical());
+        let peer_ip = peer.ip().to_canonical();
         let (Ok(gp), Ok(pp)) = (
             Arc::clone(&global_sem).try_acquire_owned(),
             Arc::clone(&proto_sem).try_acquire_owned(),
@@ -1120,7 +1129,7 @@ async fn run_spartan(
         let bu = base_url.clone();
         tokio::spawn(async move {
             let _permits = (gp, pp);
-            let _ = handle_spartan(stream, c, sh, h, port, bu).await;
+            let _ = handle_spartan(stream, c, sh, h, port, bu, peer_ip).await;
         });
     }
 }
@@ -1132,14 +1141,22 @@ async fn handle_spartan(
     host: String,
     port: u16,
     base_url: String,
+    peer_ip: std::net::IpAddr,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut buf = BufReader::new(reader);
     let line = match read_line_limited(&mut buf, MAX_REQUEST_LINE_BYTES).await {
         Ok(Some(l)) => l,
-        Ok(None) => return Ok(()),
-        Err(_) => return write_all_timed(&mut writer, b"4 Bad request\r\n").await,
+        Ok(None) => {
+            println!("proto=spartan ip={peer_ip} req=\"<eof>\"");
+            return Ok(());
+        }
+        Err(_) => {
+            println!("proto=spartan ip={peer_ip} req=\"<bad-request>\"");
+            return write_all_timed(&mut writer, b"4 Bad request\r\n").await;
+        }
     };
+    println!("proto=spartan ip={peer_ip} req=\"{}\"", sanitize_log(line.trim(), 256));
     let parts: Vec<&str> = line.trim_end_matches(['\r', '\n']).split(' ').collect();
     if parts.len() != 3 {
         return write_all_timed(&mut writer, b"4 Bad request\r\n").await;
@@ -1200,7 +1217,7 @@ async fn run_gemini(
     println!("gemini  listening on gemini://{addr}");
     loop {
         let (stream, peer) = listener.accept().await?;
-        println!("proto=gemini ip={} connect", peer.ip().to_canonical());
+        let peer_ip = peer.ip().to_canonical();
         let Some(acc) = current_tls(&tls_handle) else {
             drop(stream);
             continue;
@@ -1221,7 +1238,7 @@ async fn run_gemini(
             if let Ok(Ok(tls)) =
                 tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(stream)).await
             {
-                let _ = handle_gemini(tls, c, sh, h, port, bu).await;
+                let _ = handle_gemini(tls, c, sh, h, port, bu, peer_ip).await;
             }
         });
     }
@@ -1234,15 +1251,23 @@ async fn handle_gemini(
     host: String,
     port: u16,
     base_url: String,
+    peer_ip: std::net::IpAddr,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut buf = BufReader::new(reader);
     let url = match read_line_limited(&mut buf, MAX_REQUEST_LINE_BYTES).await {
         Ok(Some(l)) => l,
-        Ok(None) => return Ok(()),
-        Err(_) => return write_all_timed(&mut writer, b"59 Bad request\r\n").await,
+        Ok(None) => {
+            println!("proto=gemini ip={peer_ip} req=\"<eof>\"");
+            return Ok(());
+        }
+        Err(_) => {
+            println!("proto=gemini ip={peer_ip} req=\"<bad-request>\"");
+            return write_all_timed(&mut writer, b"59 Bad request\r\n").await;
+        }
     };
     let url = url.trim_end_matches(['\r', '\n']);
+    println!("proto=gemini ip={peer_ip} req=\"{}\"", sanitize_log(url, 256));
     let Some(rest) = url.strip_prefix("gemini://") else {
         return write_all_timed(&mut writer, b"59 Bad request\r\n").await;
     };
@@ -1295,7 +1320,7 @@ async fn run_ansi(
     println!("ansi    listening on tcp://{addr} (RFC 854 IAC enabled)");
     loop {
         let (stream, peer) = listener.accept().await?;
-        println!("proto=ansi ip={} connect", peer.ip().to_canonical());
+        let peer_ip = peer.ip().to_canonical();
         let (Ok(gp), Ok(pp)) = (
             Arc::clone(&global_sem).try_acquire_owned(),
             Arc::clone(&proto_sem).try_acquire_owned(),
@@ -1308,7 +1333,8 @@ async fn run_ansi(
         let bu = base_url.clone();
         tokio::spawn(async move {
             let _permits = (gp, pp);
-            let _ = handle_ansi(stream, c, sh, bu).await;
+            println!("proto=ansi ip={peer_ip} connect");
+            let _ = handle_ansi(stream, c, sh, bu, peer_ip).await;
         });
     }
 }
@@ -1391,6 +1417,7 @@ async fn handle_ansi(
     cfg: Arc<Config>,
     site_handle: SiteHandle,
     base_url: String,
+    peer_ip: std::net::IpAddr,
 ) -> std::io::Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     let mut telnet = TelnetParser::new();
@@ -1424,6 +1451,7 @@ async fn handle_ansi(
         }
         if !saw_iac && let Some(path_str) = ready_cmd {
             let trimmed = path_str.trim();
+            println!("proto=ansi ip={peer_ip} req=\"{}\"", sanitize_log(trimmed, 256));
             let req_path = if trimmed.is_empty() { "/" } else { trimmed };
             let (out, _, page_bg, page_fg) =
                 render_ansi_route(&cfg, &site_handle, req_path, &base_url);
@@ -1502,6 +1530,10 @@ async fn handle_ansi(
 
         for cmd in cmds {
             let cmd = cmd.trim();
+            println!(
+                "proto=ansi ip={peer_ip} event=input cmd=\"{}\"",
+                sanitize_log(cmd, 256)
+            );
             if cmd.eq_ignore_ascii_case("q") || cmd.eq_ignore_ascii_case("quit") {
                 let bye = format!("{}Bye.\r\n", render::ansi::reset_osc_colors());
                 let _ = write_all_timed(&mut writer, bye.as_bytes()).await;

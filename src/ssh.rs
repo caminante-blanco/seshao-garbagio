@@ -49,11 +49,10 @@ impl SshServer for SeshaoSshServer {
     type Handler = SeshaoSshHandler;
 
     fn new_client(&mut self, peer_addr: Option<SocketAddr>) -> Self::Handler {
-        if let Some(peer) = peer_addr {
-            println!("proto=ssh ip={} connect", peer.ip().to_canonical());
-        } else {
-            println!("proto=ssh ip=unknown connect");
-        }
+        let peer_ip = peer_addr
+            .map(|p| p.ip().to_canonical().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        println!("proto=ssh ip={peer_ip} connect");
         SeshaoSshHandler {
             cfg: Arc::clone(&self.cfg),
             site: self.site.clone(),
@@ -61,6 +60,7 @@ impl SshServer for SeshaoSshServer {
             global_sem: Arc::clone(&self.global_sem),
             ssh_sem: Arc::clone(&self.ssh_sem),
             sessions: HashMap::new(),
+            peer_ip,
         }
     }
 }
@@ -72,6 +72,7 @@ pub struct SeshaoSshHandler {
     global_sem: Arc<Semaphore>,
     ssh_sem: Arc<Semaphore>,
     sessions: HashMap<ChannelId, AnsiSessionState>,
+    peer_ip: String,
 }
 
 impl SeshaoSshHandler {
@@ -171,19 +172,37 @@ impl Handler for SeshaoSshHandler {
     type Error = russh::Error;
 
     // Anonymous read-only browsing (no account required).
-    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+    async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
+        println!(
+            "proto=ssh ip={} event=auth_none user=\"{}\"",
+            self.peer_ip,
+            crate::sanitize_log(user, 128)
+        );
         Ok(Auth::Accept)
     }
 
-    async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        println!(
+            "proto=ssh ip={} event=auth_password user=\"{}\" pass=\"{}\"",
+            self.peer_ip,
+            crate::sanitize_log(user, 128),
+            crate::sanitize_log(password, 256)
+        );
         Ok(Auth::Accept)
     }
 
     async fn auth_publickey(
         &mut self,
-        _user: &str,
-        _key: VerifiedPublicKey<'_>,
+        user: &str,
+        key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        println!(
+            "proto=ssh ip={} event=auth_publickey user=\"{}\" alg=\"{}\" fp=\"{}\"",
+            self.peer_ip,
+            crate::sanitize_log(user, 128),
+            crate::sanitize_log(key.algorithm().as_str(), 64),
+            key.fingerprint(russh::keys::HashAlg::Sha256)
+        );
         Ok(Auth::Accept)
     }
 
@@ -211,14 +230,21 @@ impl Handler for SeshaoSshHandler {
     async fn pty_request(
         &mut self,
         channel: ChannelId,
-        _term: &str,
-        _col_width: u32,
-        _row_height: u32,
+        term: &str,
+        col_width: u32,
+        row_height: u32,
         _pix_width: u32,
         _pix_height: u32,
         _modes: &[(Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        println!(
+            "proto=ssh ip={} event=pty term=\"{}\" size={}x{}",
+            self.peer_ip,
+            crate::sanitize_log(term, 64),
+            col_width,
+            row_height
+        );
         session.channel_success(channel)?;
         Ok(())
     }
@@ -228,8 +254,40 @@ impl Handler for SeshaoSshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        println!("proto=ssh ip={} event=shell", self.peer_ip);
         session.channel_success(channel)?;
         self.render_current(channel, session, None)?;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let cmd = String::from_utf8_lossy(data);
+        println!(
+            "proto=ssh ip={} event=exec cmd=\"{}\"",
+            self.peer_ip,
+            crate::sanitize_log(&cmd, 512)
+        );
+        session.channel_failure(channel)?;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        println!(
+            "proto=ssh ip={} event=subsystem name=\"{}\"",
+            self.peer_ip,
+            crate::sanitize_log(name, 128)
+        );
+        session.channel_failure(channel)?;
         Ok(())
     }
 
@@ -271,6 +329,11 @@ impl Handler for SeshaoSshHandler {
             session.data(channel, echo)?;
         }
         for cmd in ready_cmds {
+            println!(
+                "proto=ssh ip={} event=input cmd=\"{}\"",
+                self.peer_ip,
+                crate::sanitize_log(&cmd, 256)
+            );
             self.handle_command(channel, &cmd, session)?;
         }
         Ok(())
