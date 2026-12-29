@@ -1391,8 +1391,17 @@ pub fn render_ansi_route(
             (txt, Vec::new(), None, None)
         }
         ResolvedTarget::Static(StaticEntry::OnDisk { path, .. }) => {
-            let txt = fs::read_to_string(&path).unwrap_or_else(|_| "File unreadable\r\n".to_string());
-            (txt.replace('\n', "\r\n"), Vec::new(), None, None)
+            const MAX_ANSI_STATIC_BYTES: u64 = 256 * 1024;
+            let txt = match fs::metadata(&path) {
+                Ok(meta) if meta.len() > MAX_ANSI_STATIC_BYTES => {
+                    "File too large to display over ANSI/SSH\r\n".to_string()
+                }
+                Ok(_) => fs::read_to_string(&path)
+                    .unwrap_or_else(|_| "File unreadable\r\n".to_string())
+                    .replace('\n', "\r\n"),
+                Err(_) => "File unreadable\r\n".to_string(),
+            };
+            (txt, Vec::new(), None, None)
         }
         ResolvedTarget::UnknownWrapper | ResolvedTarget::NotFound => (
             "\x1b[31mNot found\x1b[0m\r\n".to_string(),

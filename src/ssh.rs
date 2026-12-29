@@ -1,7 +1,6 @@
 use crate::{SiteHandle, render_ansi_route};
 use russh::server::{
-    Auth, ChannelOpenHandle, Config as SshConfig, Handler, Server as SshServer, Session,
-    VerifiedPublicKey,
+    Auth, ChannelOpenHandle, Config as SshConfig, Handler, Session, VerifiedPublicKey,
 };
 use russh::{Channel, ChannelId, Pty};
 use seshao_garbagio::config::Config;
@@ -9,11 +8,19 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 
 const MAX_CHANNELS_PER_CLIENT: usize = 4;
 const MAX_INPUT_BUF_LEN: usize = 256;
 const MAX_CMDS_PER_CHUNK: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EscState {
+    None,
+    Start,
+    Csi,
+    Osc,
+}
 
 struct AnsiSessionState {
     current: String,
@@ -21,51 +28,18 @@ struct AnsiSessionState {
     links: Vec<(usize, String, bool)>,
     input_buf: String,
     last_was_cr: bool,
-    in_esc: bool,
-    _global_permit: OwnedSemaphorePermit,
-    _ssh_permit: OwnedSemaphorePermit,
+    esc: EscState,
 }
 
 impl AnsiSessionState {
-    fn new(global_permit: OwnedSemaphorePermit, ssh_permit: OwnedSemaphorePermit) -> Self {
+    fn new() -> Self {
         Self {
             current: "/".to_string(),
             history: Vec::new(),
             links: Vec::new(),
             input_buf: String::new(),
             last_was_cr: false,
-            in_esc: false,
-            _global_permit: global_permit,
-            _ssh_permit: ssh_permit,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct SeshaoSshServer {
-    pub cfg: Arc<Config>,
-    pub site: SiteHandle,
-    pub base_url: String,
-    pub global_sem: Arc<Semaphore>,
-    pub ssh_sem: Arc<Semaphore>,
-}
-
-impl SshServer for SeshaoSshServer {
-    type Handler = SeshaoSshHandler;
-
-    fn new_client(&mut self, peer_addr: Option<SocketAddr>) -> Self::Handler {
-        let peer_ip = peer_addr
-            .map(|p| p.ip().to_canonical().to_string())
-            .unwrap_or_else(|| "unknown".to_string());
-        println!("proto=ssh ip={peer_ip} connect");
-        SeshaoSshHandler {
-            cfg: Arc::clone(&self.cfg),
-            site: self.site.clone(),
-            base_url: self.base_url.clone(),
-            global_sem: Arc::clone(&self.global_sem),
-            ssh_sem: Arc::clone(&self.ssh_sem),
-            sessions: HashMap::new(),
-            peer_ip,
+            esc: EscState::None,
         }
     }
 }
@@ -74,8 +48,6 @@ pub struct SeshaoSshHandler {
     cfg: Arc<Config>,
     site: SiteHandle,
     base_url: String,
-    global_sem: Arc<Semaphore>,
-    ssh_sem: Arc<Semaphore>,
     sessions: HashMap<ChannelId, AnsiSessionState>,
     peer_ip: String,
 }
@@ -226,14 +198,7 @@ impl Handler for SeshaoSshHandler {
         if self.sessions.len() >= MAX_CHANNELS_PER_CLIENT {
             return Err(russh::Error::Disconnect);
         }
-        let Ok(global_permit) = Arc::clone(&self.global_sem).try_acquire_owned() else {
-            return Err(russh::Error::Disconnect);
-        };
-        let Ok(ssh_permit) = Arc::clone(&self.ssh_sem).try_acquire_owned() else {
-            return Err(russh::Error::Disconnect);
-        };
-        self.sessions
-            .insert(channel.id(), AnsiSessionState::new(global_permit, ssh_permit));
+        self.sessions.insert(channel.id(), AnsiSessionState::new());
         reply.accept().await;
         Ok(())
     }
@@ -293,6 +258,7 @@ impl Handler for SeshaoSshHandler {
             crate::sanitize_log(&cmd, 512)
         );
         session.channel_failure(channel)?;
+        let _ = session.close(channel);
         self.sessions.remove(&channel);
         Ok(())
     }
@@ -309,6 +275,7 @@ impl Handler for SeshaoSshHandler {
             crate::sanitize_log(name, 128)
         );
         session.channel_failure(channel)?;
+        let _ = session.close(channel);
         self.sessions.remove(&channel);
         Ok(())
     }
@@ -324,16 +291,41 @@ impl Handler for SeshaoSshHandler {
 
         if let Some(state) = self.sessions.get_mut(&channel) {
             for &b in data {
-                if state.in_esc {
-                    if (0x40..=0x7e).contains(&b) {
-                        state.in_esc = false;
+                match state.esc {
+                    EscState::Start => {
+                        match b {
+                            b'[' | b'O' => {
+                                state.esc = EscState::Csi;
+                                continue;
+                            }
+                            b']' => {
+                                state.esc = EscState::Osc;
+                                continue;
+                            }
+                            _ => {
+                                state.esc = EscState::None;
+                                // Fall through so a lone ESC does not swallow the next byte.
+                            }
+                        }
                     }
-                    continue;
+                    EscState::Csi => {
+                        if (0x40..=0x7e).contains(&b) {
+                            state.esc = EscState::None;
+                        }
+                        continue;
+                    }
+                    EscState::Osc => {
+                        if b == 0x07 || b == 0x9c || b == 0x5c {
+                            state.esc = EscState::None;
+                        }
+                        continue;
+                    }
+                    EscState::None => {}
                 }
                 match b {
                     0x1b => {
                         state.last_was_cr = false;
-                        state.in_esc = true;
+                        state.esc = EscState::Start;
                     }
                     b'\r' => {
                         state.last_was_cr = true;
@@ -427,14 +419,38 @@ pub async fn run_ssh(
     let listener = TcpListener::bind(addr).await?;
     println!("ssh     listening on ssh://{addr}");
 
-    let mut server = SeshaoSshServer {
-        cfg,
-        site,
-        base_url,
-        global_sem,
-        ssh_sem,
-    };
-    let running = server.run_on_socket(ssh_cfg, &listener);
-    running.await?;
-    Ok(())
+    loop {
+        let (stream, peer_addr) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("ssh accept error: {e}");
+                continue;
+            }
+        };
+        let Ok(global_permit) = Arc::clone(&global_sem).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let Ok(ssh_permit) = Arc::clone(&ssh_sem).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let peer_ip = peer_addr.ip().to_canonical().to_string();
+        println!("proto=ssh ip={peer_ip} connect");
+        let handler = SeshaoSshHandler {
+            cfg: Arc::clone(&cfg),
+            site: site.clone(),
+            base_url: base_url.clone(),
+            sessions: HashMap::new(),
+            peer_ip,
+        };
+        let ssh_cfg = Arc::clone(&ssh_cfg);
+        tokio::spawn(async move {
+            let _global_permit = global_permit;
+            let _ssh_permit = ssh_permit;
+            if let Ok(session) = russh::server::run_stream(ssh_cfg, stream, handler).await {
+                let _ = session.await;
+            }
+        });
+    }
 }
