@@ -174,6 +174,30 @@ pub fn render_rss(title: &str, site_url: &str, feed_url: &str, items: &[FeedItem
     out
 }
 
+/// Render a JSON Feed 1.1 document (`application/feed+json`).
+pub fn render_json_feed(title: &str, site_url: &str, feed_url: &str, items: &[FeedItem]) -> String {
+    let entries: Vec<serde_json::Value> = items
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "id": item.id,
+                "url": item.link,
+                "title": item.title,
+                "date_published": item.updated_rfc3339,
+                "content_html": item.html_content,
+            })
+        })
+        .collect();
+    let doc = serde_json::json!({
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": title,
+        "home_page_url": site_url,
+        "feed_url": feed_url,
+        "items": entries,
+    });
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string()) + "\n"
+}
+
 /// Render a Gemfeed (`text/gemini`) index of entries newest first.
 pub fn render_gemfeed(title: &str, host: &str, items: &[FeedItem]) -> String {
     let mut out = String::new();
@@ -402,5 +426,28 @@ mod tests {
         let gmi = render_gemfeed("SESHAO", "walkercwhite.com", &items);
         assert!(gmi.contains("# SESHAO\n\n"));
         assert!(gmi.contains("=> gemini://walkercwhite.com/notes/hi 2026-12-30 Hello World\n"));
+    }
+
+    #[test]
+    fn renders_json_feed_1_1() {
+        let items = vec![FeedItem {
+            id: "urn:seshao:p1:v1".into(),
+            link: "https://walkercwhite.com/notes/hi".into(),
+            title: "Hello World".into(),
+            created_at: "2026-12-30T12:00:00Z".into(),
+            updated_rfc3339: "2026-12-30T12:00:00Z".into(),
+            pub_date_rfc2822: "Wed, 30 Dec 2026 12:00:00 +0000".into(),
+            html_content: "<p>Hi</p>".into(),
+        }];
+        let json = render_json_feed(
+            "SESHAO",
+            "https://walkercwhite.com/",
+            "https://walkercwhite.com/feed.json",
+            &items,
+        );
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["version"], "https://jsonfeed.org/version/1.1");
+        assert_eq!(v["items"][0]["id"], "urn:seshao:p1:v1");
+        assert_eq!(v["items"][0]["content_html"], "<p>Hi</p>");
     }
 }

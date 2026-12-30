@@ -224,6 +224,19 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
             bytes: Arc::from(root_gmi.into_bytes().into_boxed_slice()),
         },
     );
+    let root_json = render::feed::render_json_feed(
+        &cfg.site_title,
+        &site_url,
+        &format!("https://{feed_host}/feed.json"),
+        &all_feed_items,
+    );
+    static_files.insert(
+        "/feed.json".to_string(),
+        StaticEntry::InMemory {
+            mime: "application/feed+json; charset=utf-8",
+            bytes: Arc::from(root_json.into_bytes().into_boxed_slice()),
+        },
+    );
     for (dir_key, mut items) in dir_feed_items {
         items.sort_by(|a, b| {
             b.created_at
@@ -267,6 +280,20 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
             StaticEntry::InMemory {
                 mime: "text/gemini; charset=utf-8",
                 bytes: Arc::from(gmi_feed.into_bytes().into_boxed_slice()),
+            },
+        );
+        let json_path = format!("{dir_key}/feed.json");
+        let json_feed = render::feed::render_json_feed(
+            &feed_title,
+            &dir_url,
+            &format!("https://{feed_host}{json_path}"),
+            &items,
+        );
+        static_files.insert(
+            json_path,
+            StaticEntry::InMemory {
+                mime: "application/feed+json; charset=utf-8",
+                bytes: Arc::from(json_feed.into_bytes().into_boxed_slice()),
             },
         );
     }
@@ -658,6 +685,15 @@ mod tests {
         let gmi = std::str::from_utf8(gbytes).unwrap();
         assert!(gmi.contains("=> gemini://walkercwhite.com/notes/first 2026-12-29 First"));
         assert!(site.get_static("/notes/feed.gmi").is_some());
+
+        // JSON Feed 1.1 exists at root and per directory.
+        let Some(StaticEntry::InMemory { mime: jmime, bytes: jbytes }) = site.get_static("/feed.json") else {
+            panic!("missing /feed.json");
+        };
+        assert_eq!(*jmime, "application/feed+json; charset=utf-8");
+        let jval: serde_json::Value = serde_json::from_slice(jbytes).unwrap();
+        assert_eq!(jval["version"], "https://jsonfeed.org/version/1.1");
+        assert!(site.get_static("/notes/feed.json").is_some());
 
         // Duplicate :-id must fail the build-time linter.
         fs::write(
