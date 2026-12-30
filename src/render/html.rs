@@ -131,9 +131,14 @@ impl<'a> HtmlCtx<'a> {
             }
             Node::Foreground { hex, children } => {
                 let is_block = has_block_child(children);
+                let style = if is_valid_hex_color(hex) {
+                    format!(" style=\"color: #{hex}\"")
+                } else {
+                    String::new()
+                };
                 if is_block {
                     self.close_p(out);
-                    out.push_str(&format!("<div style=\"color: #{}\">\n", escape_attr(hex)));
+                    out.push_str(&format!("<div{style}>\n"));
                     self.render_nodes(children, out, allow_para);
                     self.close_p(out);
                     out.push_str("</div>\n");
@@ -141,19 +146,21 @@ impl<'a> HtmlCtx<'a> {
                     if allow_para {
                         self.open_p(out);
                     }
-                    out.push_str(&format!("<span style=\"color: #{}\">", escape_attr(hex)));
+                    out.push_str(&format!("<span{style}>"));
                     self.render_nodes(children, out, false);
                     out.push_str("</span>");
                 }
             }
             Node::Background { hex, children } => {
                 let is_block = has_block_child(children);
+                let style = if is_valid_hex_color(hex) {
+                    format!(" style=\"background-color: #{hex}\"")
+                } else {
+                    String::new()
+                };
                 if is_block {
                     self.close_p(out);
-                    out.push_str(&format!(
-                        "<div style=\"background-color: #{}\">\n",
-                        escape_attr(hex)
-                    ));
+                    out.push_str(&format!("<div{style}>\n"));
                     self.render_nodes(children, out, allow_para);
                     self.close_p(out);
                     out.push_str("</div>\n");
@@ -161,22 +168,21 @@ impl<'a> HtmlCtx<'a> {
                     if allow_para {
                         self.open_p(out);
                     }
-                    out.push_str(&format!(
-                        "<span style=\"background-color: #{}\">",
-                        escape_attr(hex)
-                    ));
+                    out.push_str(&format!("<span{style}>"));
                     self.render_nodes(children, out, false);
                     out.push_str("</span>");
                 }
             }
             Node::Font { family, children } => {
                 let is_block = has_block_child(children);
+                let style = if is_safe_css_font(family) {
+                    format!(" style=\"font-family: {}\"", escape_attr(family))
+                } else {
+                    String::new()
+                };
                 if is_block {
                     self.close_p(out);
-                    out.push_str(&format!(
-                        "<div style=\"font-family: {}\">\n",
-                        escape_attr(family)
-                    ));
+                    out.push_str(&format!("<div{style}>\n"));
                     self.render_nodes(children, out, allow_para);
                     self.close_p(out);
                     out.push_str("</div>\n");
@@ -184,22 +190,21 @@ impl<'a> HtmlCtx<'a> {
                     if allow_para {
                         self.open_p(out);
                     }
-                    out.push_str(&format!(
-                        "<span style=\"font-family: {}\">",
-                        escape_attr(family)
-                    ));
+                    out.push_str(&format!("<span{style}>"));
                     self.render_nodes(children, out, false);
                     out.push_str("</span>");
                 }
             }
             Node::FontSize { size, children } => {
                 let is_block = has_block_child(children);
+                let style = if is_valid_css_number(size) {
+                    format!(" style=\"font-size: {size}rem\"")
+                } else {
+                    String::new()
+                };
                 if is_block {
                     self.close_p(out);
-                    out.push_str(&format!(
-                        "<div style=\"font-size: {}rem\">\n",
-                        escape_attr(size)
-                    ));
+                    out.push_str(&format!("<div{style}>\n"));
                     self.render_nodes(children, out, allow_para);
                     self.close_p(out);
                     out.push_str("</div>\n");
@@ -207,10 +212,7 @@ impl<'a> HtmlCtx<'a> {
                     if allow_para {
                         self.open_p(out);
                     }
-                    out.push_str(&format!(
-                        "<span style=\"font-size: {}rem\">",
-                        escape_attr(size)
-                    ));
+                    out.push_str(&format!("<span{style}>"));
                     self.render_nodes(children, out, false);
                     out.push_str("</span>");
                 }
@@ -265,23 +267,33 @@ impl<'a> HtmlCtx<'a> {
                 } else {
                     uri.clone()
                 };
-                out.push_str(&format!("<a href=\"{}\">", escape_attr(&rewritten)));
-                if children.is_empty() {
+                if is_safe_uri(&rewritten) {
+                    out.push_str(&format!("<a href=\"{}\">", escape_attr(&rewritten)));
+                    if children.is_empty() {
+                        out.push_str(&escape_html(&rewritten));
+                    } else {
+                        self.render_nodes(children, out, false);
+                    }
+                    out.push_str("</a>");
+                } else if children.is_empty() {
                     out.push_str(&escape_html(&rewritten));
                 } else {
                     self.render_nodes(children, out, false);
                 }
-                out.push_str("</a>");
             }
             Node::Image { uri, alt, .. } => {
                 if allow_para {
                     self.open_p(out);
                 }
-                out.push_str(&format!(
-                    "<img src=\"{}\" alt=\"{}\">",
-                    escape_attr(uri),
-                    escape_attr(alt)
-                ));
+                if is_safe_uri(uri) {
+                    out.push_str(&format!(
+                        "<img src=\"{}\" alt=\"{}\">",
+                        escape_attr(uri),
+                        escape_attr(alt)
+                    ));
+                } else {
+                    out.push_str(&escape_html(alt));
+                }
             }
             Node::Note(children) => {
                 if allow_para {
@@ -429,6 +441,31 @@ pub fn render_error(code: u16, msg: &str) -> String {
         escape_html(msg),
         escape_html(msg)
     )
+}
+
+fn is_safe_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Reject ASCII control chars in URIs.
+    if trimmed.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("gemini://")
+        || lower.starts_with("gopher://")
+        || lower.starts_with("finger://")
+        || lower.starts_with("spartan://")
+    {
+        return true;
+    }
+    // Allow relative paths/fragments only when no scheme separator ':' precedes '/', '?', '#'.
+    let prefix_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    !trimmed[..prefix_end].contains(':')
 }
 
 fn escape_html(s: &str) -> String {

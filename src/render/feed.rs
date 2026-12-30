@@ -97,6 +97,10 @@ pub fn render_atom(title: &str, site_url: &str, feed_url: &str, items: &[FeedIte
     out.push_str("<feed xmlns=\"http://www.w3.org/2005/Atom\">\n");
     out.push_str(&format!("  <id>{}</id>\n", escape_xml(feed_url)));
     out.push_str(&format!("  <title>{}</title>\n", escape_xml(title)));
+    out.push_str(&format!(
+        "  <author><name>{}</name></author>\n",
+        escape_xml(title)
+    ));
     out.push_str(&format!("  <updated>{}</updated>\n", escape_xml(updated)));
     out.push_str(&format!(
         "  <link rel=\"self\" type=\"application/atom+xml\" href=\"{}\"/>\n",
@@ -198,23 +202,47 @@ pub fn render_json_feed(title: &str, site_url: &str, feed_url: &str, items: &[Fe
     serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string()) + "\n"
 }
 
+fn sanitize_gemtext_line(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let cp = c as u32;
+            if c == '\r' || c == '\n' {
+                ' '
+            } else if cp < 0x20 || cp == 0x7F {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// Render a Gemfeed (`text/gemini`) index of entries newest first.
 pub fn render_gemfeed(title: &str, host: &str, items: &[FeedItem]) -> String {
     let mut out = String::new();
-    out.push_str(&format!("# {title}\n\n"));
+    let safe_title = sanitize_gemtext_line(title);
+    let safe_host = sanitize_gemtext_line(host);
+    out.push_str(&format!("# {safe_title}\n\n"));
     for item in items {
-        let date_only = item
+        let raw_date = item
             .created_at
             .split('T')
             .next()
             .unwrap_or(&item.created_at)
             .trim();
+        let date_only = if is_valid_date_prefix(raw_date) {
+            raw_date
+        } else {
+            "1970-01-01"
+        };
         let gmi_link = item
             .link
             .strip_prefix(&format!("https://{host}"))
-            .map(|p| format!("gemini://{host}{p}"))
-            .unwrap_or_else(|| item.link.clone());
-        let label = item.title.replace(['\r', '\n'], " ");
+            .map(|p| format!("gemini://{safe_host}{p}"))
+            .unwrap_or_else(|| sanitize_gemtext_line(&item.link));
+        let label = sanitize_gemtext_line(&item.title);
         out.push_str(&format!("=> {gmi_link} {date_only} {label}\n"));
     }
     out
@@ -249,18 +277,61 @@ fn format_tz_offset(sign: char, off: &str) -> String {
     }
 }
 
+fn is_leap_year(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 fn is_valid_date_prefix(date_part: &str) -> bool {
     let bytes = date_part.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return false;
     }
-    let y = date_part[0..4].parse::<i32>().ok();
-    let m = date_part[5..7].parse::<u32>().ok();
-    let d = date_part[8..10].parse::<u32>().ok();
-    match (y, m, d) {
-        (Some(_), Some(m), Some(d)) => (1..=12).contains(&m) && (1..=31).contains(&d),
-        _ => false,
+    if !bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        || !bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        || !bytes[8..10].iter().all(|b| b.is_ascii_digit())
+    {
+        return false;
     }
+    let (Ok(y), Ok(m), Ok(d)) = (
+        date_part[0..4].parse::<i32>(),
+        date_part[5..7].parse::<u32>(),
+        date_part[8..10].parse::<u32>(),
+    ) else {
+        return false;
+    };
+    (1..=12).contains(&m) && d >= 1 && d <= days_in_month(y, m)
+}
+
+fn is_valid_hms(hms: &str) -> bool {
+    let b = hms.as_bytes();
+    if b.len() != 8 || b[2] != b':' || b[5] != b':' {
+        return false;
+    }
+    if !b[0..2].iter().all(|c| c.is_ascii_digit())
+        || !b[3..5].iter().all(|c| c.is_ascii_digit())
+        || !b[6..8].iter().all(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let hh = hms[0..2].parse::<u32>().unwrap_or(99);
+    let mm = hms[3..5].parse::<u32>().unwrap_or(99);
+    let ss = hms[6..8].parse::<u32>().unwrap_or(99);
+    hh <= 23 && mm <= 59 && ss <= 60
 }
 
 fn format_rfc3339(date: &str) -> String {
@@ -268,6 +339,10 @@ fn format_rfc3339(date: &str) -> String {
     if let Some((date_part, time_part)) = d.split_once('T') {
         if !is_valid_date_prefix(date_part) {
             return "1970-01-01T00:00:00Z".to_string();
+        }
+        let (hms, _) = split_time_and_tz(time_part);
+        if !is_valid_hms(hms) {
+            return format!("{date_part}T00:00:00Z");
         }
         let has_tz = time_part.ends_with(['Z', 'z'])
             || time_part.contains('+')
@@ -301,8 +376,9 @@ fn format_rfc2822(date: &str) -> String {
     ];
     let wd = weekday_name(y, m, day);
     let (hms, tz) = split_time_and_tz(time_with_tz);
+    let safe_hms = if is_valid_hms(hms) { hms } else { "00:00:00" };
     format!(
-        "{wd}, {day:02} {} {y:04} {hms} {tz}",
+        "{wd}, {day:02} {} {y:04} {safe_hms} {tz}",
         months[(m - 1) as usize]
     )
 }
@@ -330,7 +406,7 @@ fn encode_uri_component(s: &str) -> String {
     out
 }
 
-fn encode_uri_path(path: &str) -> String {
+pub fn encode_uri_path(path: &str) -> String {
     path.split('/')
         .map(encode_uri_component)
         .collect::<Vec<_>>()
@@ -340,9 +416,9 @@ fn encode_uri_path(path: &str) -> String {
 fn escape_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        // Strip characters forbidden in XML 1.0 (control chars except \t, \n, \r).
+        // Strip characters forbidden in XML 1.0 (control chars except \t, \n, \r, plus FFFE/FFFF).
         let cp = c as u32;
-        if cp <= 0x08 || cp == 0x0B || cp == 0x0C || (0x0E..=0x1F).contains(&cp) {
+        if cp <= 0x08 || cp == 0x0B || cp == 0x0C || (0x0E..=0x1F).contains(&cp) || cp == 0xFFFE || cp == 0xFFFF {
             continue;
         }
         match c {

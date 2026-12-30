@@ -1480,8 +1480,11 @@ pub fn render_ansi_route(
         ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes }) => {
             const MAX_ANSI_STATIC_BYTES: usize = 256 * 1024;
             if !mime.starts_with("text/")
-                && mime != "application/json"
-                && mime != "application/xml"
+                && !mime.starts_with("application/json")
+                && !mime.starts_with("application/xml")
+                && !mime.starts_with("application/atom+xml")
+                && !mime.starts_with("application/rss+xml")
+                && !mime.starts_with("application/feed+json")
             {
                 return (
                     format!("Binary file ({mime}, {} bytes) — download over HTTP/HTTPS/Gemini/Gopher.\r\n", bytes.len()),

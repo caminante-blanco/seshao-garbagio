@@ -244,12 +244,13 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
                 .then_with(|| a.link.cmp(&b.link))
         });
         let feed_title = format!("{} — {dir_key}", cfg.site_title);
-        let dir_url = format!("https://{feed_host}{dir_key}/");
+        let dir_url_path = render::feed::encode_uri_path(&dir_key);
+        let dir_url = format!("https://{feed_host}{dir_url_path}/");
         let atom_path = format!("{dir_key}/atom.xml");
         let atom_xml = render::feed::render_atom(
             &feed_title,
             &dir_url,
-            &format!("https://{feed_host}{atom_path}"),
+            &format!("https://{feed_host}{dir_url_path}/atom.xml"),
             &items,
         );
         static_files.insert(
@@ -263,7 +264,7 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         let rss_xml = render::feed::render_rss(
             &feed_title,
             &dir_url,
-            &format!("https://{feed_host}{rss_path}"),
+            &format!("https://{feed_host}{dir_url_path}/rss.xml"),
             &items,
         );
         static_files.insert(
@@ -286,7 +287,7 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         let json_feed = render::feed::render_json_feed(
             &feed_title,
             &dir_url,
-            &format!("https://{feed_host}{json_path}"),
+            &format!("https://{feed_host}{dir_url_path}/feed.json"),
             &items,
         );
         static_files.insert(
