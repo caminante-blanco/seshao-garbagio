@@ -7,6 +7,7 @@ pub struct FeedItem {
     pub id: String,
     pub link: String,
     pub title: String,
+    pub author: Option<String>,
     pub created_at: String,
     pub updated_rfc3339: String,
     pub pub_date_rfc2822: String,
@@ -70,6 +71,11 @@ pub fn build_feed_item(
     let title = doc
         .title()
         .unwrap_or_else(|| stem.rsplit('/').next().unwrap_or(stem).to_string());
+    let author = doc
+        .metadata
+        .get("author")
+        .map(|v| v.as_str_lossy().trim().to_string())
+        .filter(|s| !s.is_empty());
     let link = format!("https://{host}{}", encode_uri_path(stem));
     let id = feed_entry_id(host, stem, &created_at, raw_id.as_deref(), version.as_deref());
     let updated_rfc3339 = format_rfc3339(&created_at);
@@ -79,6 +85,7 @@ pub fn build_feed_item(
         id,
         link,
         title,
+        author,
         created_at,
         updated_rfc3339,
         pub_date_rfc2822,
@@ -115,6 +122,12 @@ pub fn render_atom(title: &str, site_url: &str, feed_url: &str, items: &[FeedIte
         out.push_str("  <entry>\n");
         out.push_str(&format!("    <id>{}</id>\n", escape_xml(&item.id)));
         out.push_str(&format!("    <title>{}</title>\n", escape_xml(&item.title)));
+        if let Some(ref author) = item.author {
+            out.push_str(&format!(
+                "    <author><name>{}</name></author>\n",
+                escape_xml(author)
+            ));
+        }
         out.push_str(&format!(
             "    <link rel=\"alternate\" type=\"text/html\" href=\"{}\"/>\n",
             escape_xml(&item.link)
@@ -163,6 +176,9 @@ pub fn render_rss(title: &str, site_url: &str, feed_url: &str, items: &[FeedItem
         ));
         out.push_str(&format!("      <title>{}</title>\n", escape_xml(&item.title)));
         out.push_str(&format!("      <link>{}</link>\n", escape_xml(&item.link)));
+        if let Some(ref author) = item.author {
+            out.push_str(&format!("      <author>{}</author>\n", escape_xml(author)));
+        }
         out.push_str(&format!(
             "      <pubDate>{}</pubDate>\n",
             escape_xml(&item.pub_date_rfc2822)
@@ -183,13 +199,17 @@ pub fn render_json_feed(title: &str, site_url: &str, feed_url: &str, items: &[Fe
     let entries: Vec<serde_json::Value> = items
         .iter()
         .map(|item| {
-            serde_json::json!({
+            let mut obj = serde_json::json!({
                 "id": item.id,
                 "url": item.link,
                 "title": item.title,
                 "date_published": item.updated_rfc3339,
                 "content_html": item.html_content,
-            })
+            });
+            if let Some(ref author) = item.author {
+                obj["authors"] = serde_json::json!([{ "name": author }]);
+            }
+            obj
         })
         .collect();
     let doc = serde_json::json!({
@@ -494,6 +514,7 @@ mod tests {
             id: "urn:seshao:p1:v1".into(),
             link: "https://walkercwhite.com/notes/hi".into(),
             title: "Hello\nWorld".into(),
+            author: Some("Walker".into()),
             created_at: "2026-12-30T12:00:00Z".into(),
             updated_rfc3339: "2026-12-30T12:00:00Z".into(),
             pub_date_rfc2822: "Wed, 30 Dec 2026 12:00:00 +0000".into(),
@@ -510,6 +531,7 @@ mod tests {
             id: "urn:seshao:p1:v1".into(),
             link: "https://walkercwhite.com/notes/hi".into(),
             title: "Hello World".into(),
+            author: Some("Walker".into()),
             created_at: "2026-12-30T12:00:00Z".into(),
             updated_rfc3339: "2026-12-30T12:00:00Z".into(),
             pub_date_rfc2822: "Wed, 30 Dec 2026 12:00:00 +0000".into(),
@@ -524,6 +546,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["version"], "https://jsonfeed.org/version/1.1");
         assert_eq!(v["items"][0]["id"], "urn:seshao:p1:v1");
+        assert_eq!(v["items"][0]["authors"][0]["name"], "Walker");
         assert_eq!(v["items"][0]["content_html"], "<p>Hi</p>");
     }
 }

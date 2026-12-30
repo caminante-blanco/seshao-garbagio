@@ -559,7 +559,32 @@ pub fn render_document(doc: &Document, cfg: &Config, protocol: &str, base_url: &
         }
     }
 
-    ctx.out
+    strip_control_chars(&ctx.out)
+}
+
+/// Strip ANSI CSI escape sequences and C0/DEL control chars (preserving \t, \n, \r).
+fn strip_control_chars(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for seq_c in chars.by_ref() {
+                    if ('@'..='~').contains(&seq_c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let cp = c as u32;
+        if cp <= 0x08 || cp == 0x0B || cp == 0x0C || (0x0E..=0x1F).contains(&cp) || cp == 0x7F {
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -570,6 +595,14 @@ mod tests {
     fn wrap_marker_moves_edge_whitespace_outside() {
         assert_eq!(wrap_marker('*', "Forms: "), "*Forms:* ");
         assert_eq!(wrap_marker('/', " hi "), " /hi/ ");
+    }
+
+    #[test]
+    fn strip_control_chars_removes_ansi_and_c0() {
+        assert_eq!(
+            strip_control_chars("hi\x1b[31mred\x1b[0m\x00\x07\x7f\t\r\n"),
+            "hired\t\r\n"
+        );
     }
 
     #[test]
