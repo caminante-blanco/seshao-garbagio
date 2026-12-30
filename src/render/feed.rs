@@ -9,6 +9,7 @@ pub struct FeedItem {
     pub title: String,
     pub author: Option<String>,
     pub created_at: String,
+    pub sort_epoch: i64,
     pub updated_rfc3339: String,
     pub pub_date_rfc2822: String,
     pub html_content: String,
@@ -80,6 +81,7 @@ pub fn build_feed_item(
     let id = feed_entry_id(host, stem, &created_at, raw_id.as_deref(), version.as_deref());
     let updated_rfc3339 = format_rfc3339(&created_at);
     let pub_date_rfc2822 = format_rfc2822(&created_at);
+    let sort_epoch = parse_epoch_utc(&created_at);
     let html_content = html::render_body_fragment(doc, cfg);
     Some(FeedItem {
         id,
@@ -87,6 +89,7 @@ pub fn build_feed_item(
         title,
         author,
         created_at,
+        sort_epoch,
         updated_rfc3339,
         pub_date_rfc2822,
         html_content,
@@ -295,6 +298,62 @@ fn format_tz_offset(sign: char, off: &str) -> String {
     } else {
         "+0000".to_string()
     }
+}
+
+/// Parse a `YYYY-MM-DD` or RFC 3339 timestamp into Unix epoch seconds (UTC).
+/// Falls back to `0` on invalid dates.
+pub fn parse_epoch_utc(date: &str) -> i64 {
+    let d = date.trim();
+    let (date_part, time_with_tz) = match d.split_once('T') {
+        Some((dp, tp)) => (dp, tp),
+        None => (d, "00:00:00Z"),
+    };
+    if !is_valid_date_prefix(date_part) {
+        return 0;
+    }
+    let y = date_part[0..4].parse::<i64>().unwrap();
+    let m = date_part[5..7].parse::<u32>().unwrap();
+    let day = date_part[8..10].parse::<u32>().unwrap();
+    let (hms, tz) = split_time_and_tz(time_with_tz);
+    let (hh, mm, ss) = if is_valid_hms(hms) {
+        (
+            hms[0..2].parse::<i64>().unwrap_or(0),
+            hms[3..5].parse::<i64>().unwrap_or(0),
+            hms[6..8].parse::<i64>().unwrap_or(0),
+        )
+    } else {
+        (0, 0, 0)
+    };
+    let tz_offset_secs = parse_tz_offset_secs(&tz);
+    let days = days_from_civil(y, m, day);
+    days * 86_400 + hh * 3_600 + mm * 60 + ss - tz_offset_secs
+}
+
+/// Howard Hinnant's civil-from-days inverse (days since 1970-01-01).
+fn days_from_civil(mut y: i64, m: u32, d: u32) -> i64 {
+    if m <= 2 {
+        y -= 1;
+    }
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_tz_offset_secs(tz: &str) -> i64 {
+    if tz.len() != 5 {
+        return 0;
+    }
+    let sign = match tz.as_bytes()[0] {
+        b'+' => 1_i64,
+        b'-' => -1_i64,
+        _ => return 0,
+    };
+    let hh = tz[1..3].parse::<i64>().unwrap_or(0);
+    let mm = tz[3..5].parse::<i64>().unwrap_or(0);
+    sign * (hh * 3_600 + mm * 60)
 }
 
 fn is_leap_year(y: i32) -> bool {
@@ -516,6 +575,7 @@ mod tests {
             title: "Hello\nWorld".into(),
             author: Some("Walker".into()),
             created_at: "2026-12-30T12:00:00Z".into(),
+            sort_epoch: parse_epoch_utc("2026-12-30T12:00:00Z"),
             updated_rfc3339: "2026-12-30T12:00:00Z".into(),
             pub_date_rfc2822: "Wed, 30 Dec 2026 12:00:00 +0000".into(),
             html_content: "<p>Hi</p>".into(),
@@ -526,6 +586,15 @@ mod tests {
     }
 
     #[test]
+    fn parse_epoch_utc_orders_mixed_offsets() {
+        let a = parse_epoch_utc("2026-12-30T12:00:00Z");
+        let b = parse_epoch_utc("2026-12-30T07:00:00-06:00"); // 13:00Z (newer than a)
+        let c = parse_epoch_utc("2026-12-30T13:30:00+02:00"); // 11:30Z (older than a)
+        assert!(b > a);
+        assert!(a > c);
+    }
+
+    #[test]
     fn renders_json_feed_1_1() {
         let items = vec![FeedItem {
             id: "urn:seshao:p1:v1".into(),
@@ -533,6 +602,7 @@ mod tests {
             title: "Hello World".into(),
             author: Some("Walker".into()),
             created_at: "2026-12-30T12:00:00Z".into(),
+            sort_epoch: parse_epoch_utc("2026-12-30T12:00:00Z"),
             updated_rfc3339: "2026-12-30T12:00:00Z".into(),
             pub_date_rfc2822: "Wed, 30 Dec 2026 12:00:00 +0000".into(),
             html_content: "<p>Hi</p>".into(),

@@ -146,9 +146,15 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         &mut dir_subdirs,
     )?;
 
-    // Build pre-rendered Finger level views + in-memory Atom/RSS feeds (zero on-disk state).
+    // Build pre-rendered Finger level views + in-memory Atom/RSS/JSON/Gemfeed feeds (zero on-disk state).
     // Note: `:-id` collision checking is a seshao-garbagio build-time linter, not part of SPEC.md.
-    let feed_host = cfg.public_host.as_deref().unwrap_or("localhost");
+    let feed_host = match cfg.public_host.as_deref() {
+        Some(h) if !h.trim().is_empty() => h.trim(),
+        _ => {
+            eprintln!("WARN: public_host is unset; feed URLs will use 'localhost'");
+            "localhost"
+        }
+    };
     let site_url = format!("https://{feed_host}/");
     let mut seen_ids: HashMap<String, String> = HashMap::new();
     let mut all_feed_items: Vec<render::feed::FeedItem> = Vec::new();
@@ -171,23 +177,41 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
             }
         }
         if let Some(item) = render::feed::build_feed_item(doc, cfg, feed_host, stem) {
-            let dir_key = match stem.rsplit_once('/') {
-                Some((parent, _)) if !parent.is_empty() => parent.to_string(),
-                _ => String::new(),
-            };
-            if !dir_key.is_empty() {
+            // Propagate into every ancestor directory feed so nested posts appear at parent levels.
+            let mut cursor = stem.as_str();
+            while let Some((parent, _)) = cursor.rsplit_once('/') {
+                if parent.is_empty() {
+                    break;
+                }
                 dir_feed_items
-                    .entry(dir_key)
+                    .entry(parent.to_string())
                     .or_default()
                     .push(item.clone());
+                cursor = parent;
             }
             all_feed_items.push(item);
         }
     }
 
+    let insert_feed = |static_files: &mut HashMap<String, StaticEntry>,
+                       path: String,
+                       mime: &'static str,
+                       body: String| {
+        if static_files.contains_key(&path) {
+            eprintln!("WARN: generated feed '{path}' shadows an existing static file on disk");
+        }
+        static_files.insert(
+            path,
+            StaticEntry::InMemory {
+                mime,
+                bytes: Arc::from(body.into_bytes().into_boxed_slice()),
+            },
+        );
+    };
+
     all_feed_items.sort_by(|a, b| {
-        b.created_at
-            .cmp(&a.created_at)
+        b.sort_epoch
+            .cmp(&a.sort_epoch)
             .then_with(|| a.link.cmp(&b.link))
     });
     let root_atom = render::feed::render_atom(
@@ -196,12 +220,11 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         &format!("https://{feed_host}/atom.xml"),
         &all_feed_items,
     );
-    static_files.insert(
+    insert_feed(
+        &mut static_files,
         "/atom.xml".to_string(),
-        StaticEntry::InMemory {
-            mime: "application/atom+xml; charset=utf-8",
-            bytes: Arc::from(root_atom.into_bytes().into_boxed_slice()),
-        },
+        "application/atom+xml; charset=utf-8",
+        root_atom,
     );
     let root_rss = render::feed::render_rss(
         &cfg.site_title,
@@ -209,20 +232,18 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         &format!("https://{feed_host}/rss.xml"),
         &all_feed_items,
     );
-    static_files.insert(
+    insert_feed(
+        &mut static_files,
         "/rss.xml".to_string(),
-        StaticEntry::InMemory {
-            mime: "application/rss+xml; charset=utf-8",
-            bytes: Arc::from(root_rss.into_bytes().into_boxed_slice()),
-        },
+        "application/rss+xml; charset=utf-8",
+        root_rss,
     );
     let root_gmi = render::feed::render_gemfeed(&cfg.site_title, feed_host, &all_feed_items);
-    static_files.insert(
+    insert_feed(
+        &mut static_files,
         "/feed.gmi".to_string(),
-        StaticEntry::InMemory {
-            mime: "text/gemini; charset=utf-8",
-            bytes: Arc::from(root_gmi.into_bytes().into_boxed_slice()),
-        },
+        "text/gemini; charset=utf-8",
+        root_gmi,
     );
     let root_json = render::feed::render_json_feed(
         &cfg.site_title,
@@ -230,72 +251,63 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         &format!("https://{feed_host}/feed.json"),
         &all_feed_items,
     );
-    static_files.insert(
+    insert_feed(
+        &mut static_files,
         "/feed.json".to_string(),
-        StaticEntry::InMemory {
-            mime: "application/feed+json; charset=utf-8",
-            bytes: Arc::from(root_json.into_bytes().into_boxed_slice()),
-        },
+        "application/feed+json; charset=utf-8",
+        root_json,
     );
     for (dir_key, mut items) in dir_feed_items {
         items.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
+            b.sort_epoch
+                .cmp(&a.sort_epoch)
                 .then_with(|| a.link.cmp(&b.link))
         });
         let feed_title = format!("{} — {dir_key}", cfg.site_title);
         let dir_url_path = render::feed::encode_uri_path(&dir_key);
         let dir_url = format!("https://{feed_host}{dir_url_path}/");
-        let atom_path = format!("{dir_key}/atom.xml");
         let atom_xml = render::feed::render_atom(
             &feed_title,
             &dir_url,
             &format!("https://{feed_host}{dir_url_path}/atom.xml"),
             &items,
         );
-        static_files.insert(
-            atom_path,
-            StaticEntry::InMemory {
-                mime: "application/atom+xml; charset=utf-8",
-                bytes: Arc::from(atom_xml.into_bytes().into_boxed_slice()),
-            },
+        insert_feed(
+            &mut static_files,
+            format!("{dir_key}/atom.xml"),
+            "application/atom+xml; charset=utf-8",
+            atom_xml,
         );
-        let rss_path = format!("{dir_key}/rss.xml");
         let rss_xml = render::feed::render_rss(
             &feed_title,
             &dir_url,
             &format!("https://{feed_host}{dir_url_path}/rss.xml"),
             &items,
         );
-        static_files.insert(
-            rss_path,
-            StaticEntry::InMemory {
-                mime: "application/rss+xml; charset=utf-8",
-                bytes: Arc::from(rss_xml.into_bytes().into_boxed_slice()),
-            },
+        insert_feed(
+            &mut static_files,
+            format!("{dir_key}/rss.xml"),
+            "application/rss+xml; charset=utf-8",
+            rss_xml,
         );
-        let gmi_path = format!("{dir_key}/feed.gmi");
         let gmi_feed = render::feed::render_gemfeed(&feed_title, feed_host, &items);
-        static_files.insert(
-            gmi_path,
-            StaticEntry::InMemory {
-                mime: "text/gemini; charset=utf-8",
-                bytes: Arc::from(gmi_feed.into_bytes().into_boxed_slice()),
-            },
+        insert_feed(
+            &mut static_files,
+            format!("{dir_key}/feed.gmi"),
+            "text/gemini; charset=utf-8",
+            gmi_feed,
         );
-        let json_path = format!("{dir_key}/feed.json");
         let json_feed = render::feed::render_json_feed(
             &feed_title,
             &dir_url,
             &format!("https://{feed_host}{dir_url_path}/feed.json"),
             &items,
         );
-        static_files.insert(
-            json_path,
-            StaticEntry::InMemory {
-                mime: "application/feed+json; charset=utf-8",
-                bytes: Arc::from(json_feed.into_bytes().into_boxed_slice()),
-            },
+        insert_feed(
+            &mut static_files,
+            format!("{dir_key}/feed.json"),
+            "application/feed+json; charset=utf-8",
+            json_feed,
         );
     }
 
@@ -611,12 +623,12 @@ mod tests {
     fn builds_atom_and_rss_feeds_and_lints_duplicate_ids() {
         let tmp = std::env::temp_dir().join(format!("seshao_feed_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(tmp.join("notes")).unwrap();
+        fs::create_dir_all(tmp.join("notes/2026")).unwrap();
         // Undated page must be excluded from feeds.
         fs::write(tmp.join("index.seshao"), "(metadata :-title [Home])\n(text [Hi])\n").unwrap();
-        // Dated post with :-id and semver.
+        // Deeply nested dated post with :-id and semver.
         fs::write(
-            tmp.join("notes/first.seshao"),
+            tmp.join("notes/2026/first.seshao"),
             "(metadata :-title [First] :-created-at (= 2026-12-29) :-id [post-1] :-version [2.1.0])\n(text [Body one])\n",
         )
         .unwrap();
@@ -670,13 +682,14 @@ mod tests {
         let rss = std::str::from_utf8(rbytes).unwrap();
         assert!(rss.contains("urn:seshao:post-1:v2"));
 
-        // Per-directory feed contains only notes/ posts.
+        // Ancestor and nested directory feeds both contain notes/2026/first.seshao.
         let Some(StaticEntry::InMemory { bytes: nbytes, .. }) = site.get_static("/notes/atom.xml") else {
             panic!("missing /notes/atom.xml");
         };
         let notes_atom = std::str::from_utf8(nbytes).unwrap();
         assert!(notes_atom.contains("urn:seshao:post-1:v2"));
         assert!(!notes_atom.contains("Body two"));
+        assert!(site.get_static("/notes/2026/atom.xml").is_some());
 
         // Gemfeed exists at root and per directory.
         let Some(StaticEntry::InMemory { mime: gmime, bytes: gbytes }) = site.get_static("/feed.gmi") else {
@@ -684,8 +697,9 @@ mod tests {
         };
         assert_eq!(*gmime, "text/gemini; charset=utf-8");
         let gmi = std::str::from_utf8(gbytes).unwrap();
-        assert!(gmi.contains("=> gemini://walkercwhite.com/notes/first 2026-12-29 First"));
+        assert!(gmi.contains("=> gemini://walkercwhite.com/notes/2026/first 2026-12-29 First"));
         assert!(site.get_static("/notes/feed.gmi").is_some());
+        assert!(site.get_static("/notes/2026/feed.gmi").is_some());
 
         // JSON Feed 1.1 exists at root and per directory.
         let Some(StaticEntry::InMemory { mime: jmime, bytes: jbytes }) = site.get_static("/feed.json") else {
