@@ -24,6 +24,8 @@ pub struct Config {
     pub acme_webroot: Option<PathBuf>,
     #[serde(default = "default_site_title")]
     pub site_title: String,
+    /// Optional feed-level author name (falls back to `site_title` when unset).
+    pub site_author: Option<String>,
     /// Optional public hostname used when emitting absolute links in plain-text outputs.
     pub public_host: Option<String>,
     /// Wire path prefix reserved for virtual `:-seshao` routes (default: `"/s"`).

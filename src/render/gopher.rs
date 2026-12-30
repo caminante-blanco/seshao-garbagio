@@ -707,6 +707,7 @@ mod tests {
             ssh_host_key: None,
             acme_webroot: None,
             site_title: "Test".to_string(),
+            site_author: None,
             public_host: None,
             seshao_prefix: "/s".to_string(),
             max_connections: 100,

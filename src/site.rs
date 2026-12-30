@@ -214,8 +214,10 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
             .cmp(&a.sort_epoch)
             .then_with(|| a.link.cmp(&b.link))
     });
+    let feed_author = cfg.site_author.as_deref().unwrap_or(&cfg.site_title);
     let root_atom = render::feed::render_atom(
         &cfg.site_title,
+        feed_author,
         &site_url,
         &format!("https://{feed_host}/atom.xml"),
         &all_feed_items,
@@ -268,6 +270,7 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         let dir_url = format!("https://{feed_host}{dir_url_path}/");
         let atom_xml = render::feed::render_atom(
             &feed_title,
+            feed_author,
             &dir_url,
             &format!("https://{feed_host}{dir_url_path}/atom.xml"),
             &items,
@@ -591,6 +594,7 @@ mod tests {
             ssh_host_key: None,
             acme_webroot: None,
             site_title: "Test".to_string(),
+            site_author: None,
             public_host: None,
             seshao_prefix: "/s".to_string(),
             max_connections: 100,
@@ -656,6 +660,7 @@ mod tests {
             ssh_host_key: None,
             acme_webroot: None,
             site_title: "Test".to_string(),
+            site_author: Some("Walker White".to_string()),
             public_host: Some("walkercwhite.com".to_string()),
             seshao_prefix: "/s".to_string(),
             max_connections: 100,
@@ -671,6 +676,8 @@ mod tests {
         };
         assert_eq!(*mime, "application/atom+xml; charset=utf-8");
         let atom = std::str::from_utf8(bytes).unwrap();
+        assert!(atom.contains("<title>Test</title>"));
+        assert!(atom.contains("<author><name>Walker White</name></author>"));
         assert!(atom.contains("tag:walkercwhite.com,2026-12-29:post-1:v2"));
         assert!(atom.contains("https://walkercwhite.com/second"));
         assert!(!atom.contains("<title>Home</title>"));

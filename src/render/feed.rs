@@ -101,7 +101,13 @@ pub fn build_feed_item(
     })
 }
 
-pub fn render_atom(title: &str, site_url: &str, feed_url: &str, items: &[FeedItem]) -> String {
+pub fn render_atom(
+    title: &str,
+    author: &str,
+    site_url: &str,
+    feed_url: &str,
+    items: &[FeedItem],
+) -> String {
     let updated = items
         .first()
         .map(|i| i.updated_rfc3339.as_str())
@@ -114,7 +120,7 @@ pub fn render_atom(title: &str, site_url: &str, feed_url: &str, items: &[FeedIte
     out.push_str(&format!("  <title>{}</title>\n", escape_xml(title)));
     out.push_str(&format!(
         "  <author><name>{}</name></author>\n",
-        escape_xml(title)
+        escape_xml(author)
     ));
     out.push_str(&format!("  <updated>{}</updated>\n", escape_xml(updated)));
     out.push_str(&format!(
