@@ -130,12 +130,21 @@ impl<'a> HtmlCtx<'a> {
                 }
             }
             Node::Foreground { hex, children } => {
-                if allow_para && !has_block_child(children) {
-                    self.open_p(out);
+                let is_block = has_block_child(children);
+                if is_block {
+                    self.close_p(out);
+                    out.push_str(&format!("<div style=\"color: #{}\">\n", escape_attr(hex)));
+                    self.render_nodes(children, out, allow_para);
+                    self.close_p(out);
+                    out.push_str("</div>\n");
+                } else {
+                    if allow_para {
+                        self.open_p(out);
+                    }
+                    out.push_str(&format!("<span style=\"color: #{}\">", escape_attr(hex)));
+                    self.render_nodes(children, out, false);
+                    out.push_str("</span>");
                 }
-                out.push_str(&format!("<span style=\"color: #{}\">", escape_attr(hex)));
-                self.render_nodes(children, out, allow_para && has_block_child(children));
-                out.push_str("</span>");
             }
             Node::Background { hex, children } => {
                 let is_block = has_block_child(children);
@@ -161,26 +170,50 @@ impl<'a> HtmlCtx<'a> {
                 }
             }
             Node::Font { family, children } => {
-                if allow_para && !has_block_child(children) {
-                    self.open_p(out);
+                let is_block = has_block_child(children);
+                if is_block {
+                    self.close_p(out);
+                    out.push_str(&format!(
+                        "<div style=\"font-family: {}\">\n",
+                        escape_attr(family)
+                    ));
+                    self.render_nodes(children, out, allow_para);
+                    self.close_p(out);
+                    out.push_str("</div>\n");
+                } else {
+                    if allow_para {
+                        self.open_p(out);
+                    }
+                    out.push_str(&format!(
+                        "<span style=\"font-family: {}\">",
+                        escape_attr(family)
+                    ));
+                    self.render_nodes(children, out, false);
+                    out.push_str("</span>");
                 }
-                out.push_str(&format!(
-                    "<span style=\"font-family: {}\">",
-                    escape_attr(family)
-                ));
-                self.render_nodes(children, out, allow_para && has_block_child(children));
-                out.push_str("</span>");
             }
             Node::FontSize { size, children } => {
-                if allow_para && !has_block_child(children) {
-                    self.open_p(out);
+                let is_block = has_block_child(children);
+                if is_block {
+                    self.close_p(out);
+                    out.push_str(&format!(
+                        "<div style=\"font-size: {}rem\">\n",
+                        escape_attr(size)
+                    ));
+                    self.render_nodes(children, out, allow_para);
+                    self.close_p(out);
+                    out.push_str("</div>\n");
+                } else {
+                    if allow_para {
+                        self.open_p(out);
+                    }
+                    out.push_str(&format!(
+                        "<span style=\"font-size: {}rem\">",
+                        escape_attr(size)
+                    ));
+                    self.render_nodes(children, out, false);
+                    out.push_str("</span>");
                 }
-                out.push_str(&format!(
-                    "<span style=\"font-size: {}rem\">",
-                    escape_attr(size)
-                ));
-                self.render_nodes(children, out, allow_para && has_block_child(children));
-                out.push_str("</span>");
             }
             Node::UnorderedList(items) => {
                 self.close_p(out);
@@ -354,7 +387,7 @@ pub fn render_document(doc: &Document, cfg: &Config) -> String {
     }
 
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n  <link rel=\"stylesheet\" href=\"/fonts/fonts.css\">\n  <title>{}</title>\n{}  <style>\n    body {{ max-width: 72ch; margin: 2rem auto; padding: 0 1rem; font-family: system-ui, sans-serif; line-height: 1.55; }}\n{}    pre {{ background: #f4f4f4; padding: 0.75rem; overflow-x: auto; }}\n    blockquote {{ border-left: 3px solid #999; margin-left: 0; padding-left: 1rem; color: #555; }}\n    table {{ border-collapse: collapse; margin: 1rem 0; }}\n    th, td {{ border: 1px solid #ccc; padding: 0.35rem 0.6rem; }}\n  </style>\n</head>\n<body>\n<main>\n{}\n</main>\n</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n  <link rel=\"stylesheet\" href=\"/fonts/fonts.css\">\n  <title>{}</title>\n{}  <style>\n    body {{ max-width: 72ch; margin: 2rem auto; padding: 0 1rem; font-family: system-ui, sans-serif; line-height: 1.55; }}\n{}    hr {{ border: none; border-top: 1px solid currentColor; }}\n    pre {{ border: 1px solid currentColor; padding: 0.75rem; overflow-x: auto; }}\n    blockquote {{ border-left: 3px solid currentColor; margin-left: 0; padding-left: 1rem; }}\n    table {{ border-collapse: collapse; margin: 1rem 0; }}\n    th, td {{ border: 1px solid currentColor; padding: 0.35rem 0.6rem; }}\n  </style>\n</head>\n<body>\n<main>\n{}\n</main>\n</body>\n</html>\n",
         escape_html(&title),
         meta_tags,
         page_theme_css,
@@ -489,5 +522,39 @@ mod tests {
         assert!(is_safe_css_font(r#""Noto Serif CJK JP", "Source Code Pro 2.0", monospace"#));
         assert!(!is_safe_css_font("foo; } body { background: red }"));
         assert!(!is_safe_css_font("</style><script>alert(1)</script>"));
+    }
+
+    #[test]
+    fn block_wrappers_use_div_and_hr_uses_current_color() {
+        let cfg = Config {
+            content_root: std::path::PathBuf::from("."),
+            http_socket: None,
+            https_socket: None,
+            gopher_socket: None,
+            finger_socket: None,
+            spartan_socket: None,
+            gemini_socket: None,
+            ansi_socket: None,
+            ssh_socket: None,
+            https_cert: None,
+            https_key: None,
+            gemini_cert: None,
+            gemini_key: None,
+            ssh_host_key: None,
+            acme_webroot: None,
+            site_title: "Test".to_string(),
+            public_host: None,
+            seshao_prefix: "/s".to_string(),
+            max_connections: 100,
+            max_http_connections: 100,
+            max_other_connections: 100,
+            max_ssh_connections: 100,
+            custom_logic: crate::config::CustomLogicConfig::default(),
+        };
+        let doc = eval_document_str("(foreground (# a89984) (line))", Env::new()).unwrap();
+        let html = render_document(&doc, &cfg);
+        assert!(html.contains("border-top: 1px solid currentColor;"));
+        assert!(html.contains("<div style=\"color: #a89984\">\n<hr>\n</div>\n"));
+        assert!(!html.contains("<span style=\"color: #a89984\"><hr>"));
     }
 }
