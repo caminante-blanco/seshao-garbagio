@@ -267,33 +267,23 @@ impl<'a> HtmlCtx<'a> {
                 } else {
                     uri.clone()
                 };
-                if is_safe_uri(&rewritten) {
-                    out.push_str(&format!("<a href=\"{}\">", escape_attr(&rewritten)));
-                    if children.is_empty() {
-                        out.push_str(&escape_html(&rewritten));
-                    } else {
-                        self.render_nodes(children, out, false);
-                    }
-                    out.push_str("</a>");
-                } else if children.is_empty() {
+                out.push_str(&format!("<a href=\"{}\">", escape_attr(&rewritten)));
+                if children.is_empty() {
                     out.push_str(&escape_html(&rewritten));
                 } else {
                     self.render_nodes(children, out, false);
                 }
+                out.push_str("</a>");
             }
             Node::Image { uri, alt, .. } => {
                 if allow_para {
                     self.open_p(out);
                 }
-                if is_safe_uri(uri) {
-                    out.push_str(&format!(
-                        "<img src=\"{}\" alt=\"{}\">",
-                        escape_attr(uri),
-                        escape_attr(alt)
-                    ));
-                } else {
-                    out.push_str(&escape_html(alt));
-                }
+                out.push_str(&format!(
+                    "<img src=\"{}\" alt=\"{}\">",
+                    escape_attr(uri),
+                    escape_attr(alt)
+                ));
             }
             Node::Note(children) => {
                 if allow_para {
@@ -441,31 +431,6 @@ pub fn render_error(code: u16, msg: &str) -> String {
         escape_html(msg),
         escape_html(msg)
     )
-}
-
-fn is_safe_uri(uri: &str) -> bool {
-    let trimmed = uri.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    // Reject ASCII control chars in URIs.
-    if trimmed.bytes().any(|b| b <= 0x1F || b == 0x7F) {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("gemini://")
-        || lower.starts_with("gopher://")
-        || lower.starts_with("finger://")
-        || lower.starts_with("spartan://")
-    {
-        return true;
-    }
-    // Allow relative paths/fragments only when no scheme separator ':' precedes '/', '?', '#'.
-    let prefix_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
-    !trimmed[..prefix_end].contains(':')
 }
 
 fn escape_html(s: &str) -> String {
