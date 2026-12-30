@@ -317,17 +317,17 @@ pub fn render_document(doc: &Document, cfg: &Config) -> String {
     let mut page_theme_css = String::new();
     if page_bg.is_some() || page_fg.is_some() || page_font.is_some() || page_font_size.is_some() {
         page_theme_css.push_str("    body {");
-        if let Some(bg) = page_bg {
-            page_theme_css.push_str(&format!(" background-color: #{};", escape_attr(bg)));
+        if let Some(bg) = page_bg.filter(|s| is_valid_hex_color(s)) {
+            page_theme_css.push_str(&format!(" background-color: #{bg};"));
         }
-        if let Some(fg) = page_fg {
-            page_theme_css.push_str(&format!(" color: #{};", escape_attr(fg)));
+        if let Some(fg) = page_fg.filter(|s| is_valid_hex_color(s)) {
+            page_theme_css.push_str(&format!(" color: #{fg};"));
         }
-        if let Some(font) = page_font {
-            page_theme_css.push_str(&format!(" font-family: {};", escape_attr(font)));
+        if let Some(font) = page_font.filter(|s| is_safe_css_font(s)) {
+            page_theme_css.push_str(&format!(" font-family: {font};"));
         }
-        if let Some(size) = page_font_size {
-            page_theme_css.push_str(&format!(" font-size: {}rem;", escape_attr(size)));
+        if let Some(size) = page_font_size.filter(|s| is_valid_css_number(s)) {
+            page_theme_css.push_str(&format!(" font-size: {size}rem;"));
         }
         page_theme_css.push_str(" }\n");
     }
@@ -354,7 +354,7 @@ pub fn render_document(doc: &Document, cfg: &Config) -> String {
     }
 
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n  <title>{}</title>\n{}  <style>\n    body {{ max-width: 72ch; margin: 2rem auto; padding: 0 1rem; font-family: system-ui, sans-serif; line-height: 1.55; }}\n{}    pre {{ background: #f4f4f4; padding: 0.75rem; overflow-x: auto; }}\n    blockquote {{ border-left: 3px solid #999; margin-left: 0; padding-left: 1rem; color: #555; }}\n    table {{ border-collapse: collapse; margin: 1rem 0; }}\n    th, td {{ border: 1px solid #ccc; padding: 0.35rem 0.6rem; }}\n  </style>\n</head>\n<body>\n<main>\n{}\n</main>\n</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n  <link rel=\"stylesheet\" href=\"/fonts/fonts.css\">\n  <title>{}</title>\n{}  <style>\n    body {{ max-width: 72ch; margin: 2rem auto; padding: 0 1rem; font-family: system-ui, sans-serif; line-height: 1.55; }}\n{}    pre {{ background: #f4f4f4; padding: 0.75rem; overflow-x: auto; }}\n    blockquote {{ border-left: 3px solid #999; margin-left: 0; padding-left: 1rem; color: #555; }}\n    table {{ border-collapse: collapse; margin: 1rem 0; }}\n    th, td {{ border: 1px solid #ccc; padding: 0.35rem 0.6rem; }}\n  </style>\n</head>\n<body>\n<main>\n{}\n</main>\n</body>\n</html>\n",
         escape_html(&title),
         meta_tags,
         page_theme_css,
@@ -399,6 +399,95 @@ fn escape_html(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+fn is_valid_hex_color(s: &str) -> bool {
+    matches!(s.len(), 3 | 4 | 6 | 8) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_css_number(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mut seen_dot = false;
+    let mut seen_digit = false;
+    for b in s.bytes() {
+        if b.is_ascii_digit() {
+            seen_digit = true;
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            return false;
+        }
+    }
+    seen_digit
+}
+
+/// Allow any CSS font-family string (including Unicode, quotes, spaces, dots, commas)
+/// while blocking characters that can break out of a CSS declaration or `<style>` block.
+fn is_safe_css_font(s: &str) -> bool {
+    !s.is_empty()
+        && !s.chars().any(|c| {
+            c.is_control() || matches!(c, '<' | '>' | ';' | '{' | '}' | '\\')
+        })
+}
+
 fn escape_attr(s: &str) -> String {
     escape_html(s).replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::eval_document_str;
+    use crate::eval::Env;
+
+    #[test]
+    fn page_font_preserves_quotes_and_unicode_inside_style() {
+        let cfg = Config {
+            content_root: std::path::PathBuf::from("."),
+            http_socket: None,
+            https_socket: None,
+            gopher_socket: None,
+            finger_socket: None,
+            spartan_socket: None,
+            gemini_socket: None,
+            ansi_socket: None,
+            ssh_socket: None,
+            https_cert: None,
+            https_key: None,
+            gemini_cert: None,
+            gemini_key: None,
+            ssh_host_key: None,
+            acme_webroot: None,
+            site_title: "Test".to_string(),
+            public_host: None,
+            seshao_prefix: "/s".to_string(),
+            max_connections: 100,
+            max_http_connections: 100,
+            max_other_connections: 100,
+            max_ssh_connections: 100,
+            custom_logic: crate::config::CustomLogicConfig::default(),
+        };
+        let src = r#"(* :font ["Monaspace Xenon", "Noto Sans", ui-monospace, monospace])
+(* :background (# 000000))
+(* :foreground (# ebdbb2))
+(* :font-size (+ 1.1))
+(text [hi])"#;
+        let doc = eval_document_str(src, Env::new()).unwrap();
+        let html = render_document(&doc, &cfg);
+        assert!(html.contains(
+            r#"font-family: "Monaspace Xenon", "Noto Sans", ui-monospace, monospace;"#
+        ));
+        assert!(html.contains("background-color: #000000;"));
+        assert!(html.contains("color: #ebdbb2;"));
+        assert!(html.contains("font-size: 1.1rem;"));
+        assert!(!html.contains("&quot;Monaspace Xenon&quot;"));
+        assert!(html.contains(r#"<link rel="stylesheet" href="/fonts/fonts.css">"#));
+    }
+
+    #[test]
+    fn page_font_allows_unicode_and_blocks_style_breakout() {
+        assert!(is_safe_css_font(r#""Noto Serif CJK JP", "Source Code Pro 2.0", monospace"#));
+        assert!(!is_safe_css_font("foo; } body { background: red }"));
+        assert!(!is_safe_css_font("</style><script>alert(1)</script>"));
+    }
 }

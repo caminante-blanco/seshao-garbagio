@@ -927,8 +927,13 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 return write_http(&mut writer, 404, "Not Found", "text/html; charset=utf-8", body.as_bytes(), is_head).await;
             };
             let len = file.metadata().await?.len();
+            let cache_hdr = if mime.starts_with("font/") {
+                "Cache-Control: public, max-age=31536000, immutable\r\n"
+            } else {
+                ""
+            };
             let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\n{cache_hdr}X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
             );
             write_all_timed(&mut writer, head.as_bytes()).await?;
             if is_head {
@@ -952,8 +957,13 @@ async fn write_http<W: AsyncWrite + Unpin>(
     body: &[u8],
     is_head: bool,
 ) -> std::io::Result<()> {
+    let cache_hdr = if content_type.starts_with("font/") {
+        "Cache-Control: public, max-age=31536000, immutable\r\n"
+    } else {
+        ""
+    };
     let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{cache_hdr}X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len()
     );
     write_all_timed(writer, head.as_bytes()).await?;
