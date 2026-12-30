@@ -29,8 +29,8 @@ pub fn major_version(version: Option<&str>) -> u64 {
         .unwrap_or(1)
 }
 
-/// Deterministic feed entry ID using `:-id` (if set) + major `:-version`:
-/// - With `:-id`: `urn:seshao:<id>:v<major>` (defaults to `:v1` when `:-version` is absent)
+/// Deterministic RFC 4151 `tag:` feed entry ID using `:-id` (if set) + major `:-version`:
+/// - With `:-id`: `tag:<host>,<YYYY-MM-DD>:<id>:v<major>` (defaults to `:v1` when `:-version` is absent)
 /// - Without `:-id`, with `:-version`: `tag:<host>,<YYYY-MM-DD>:<stem>:v<major>`
 /// - Without either: `https://<host><stem>`
 pub fn feed_entry_id(
@@ -40,15 +40,20 @@ pub fn feed_entry_id(
     raw_id: Option<&str>,
     version: Option<&str>,
 ) -> String {
+    let date_only = created_at.split('T').next().unwrap_or(created_at).trim();
+    let date_tag = if is_valid_date_prefix(date_only) {
+        date_only
+    } else {
+        "1970-01-01"
+    };
     if let Some(id) = raw_id.map(str::trim).filter(|s| !s.is_empty()) {
         let major = major_version(version);
-        return format!("urn:seshao:{}:v{major}", encode_uri_component(id));
+        return format!("tag:{host},{date_tag}:{}:v{major}", encode_uri_component(id));
     }
     if let Some(ver) = version.map(str::trim).filter(|s| !s.is_empty()) {
-        let date_only = created_at.split('T').next().unwrap_or(created_at).trim();
         let major = major_version(Some(ver));
         return format!(
-            "tag:{host},{date_only}:{}:v{major}",
+            "tag:{host},{date_tag}:{}:v{major}",
             encode_uri_path(stem)
         );
     }
@@ -520,15 +525,15 @@ mod tests {
     fn entry_id_uses_major_version_and_fallbacks() {
         assert_eq!(
             feed_entry_id("walkercwhite.com", "/notes/a", "2026-12-30", Some("hello"), None),
-            "urn:seshao:hello:v1"
+            "tag:walkercwhite.com,2026-12-30:hello:v1"
         );
         assert_eq!(
             feed_entry_id("walkercwhite.com", "/notes/a", "2026-12-30", Some("hello"), Some("1.4.2")),
-            "urn:seshao:hello:v1"
+            "tag:walkercwhite.com,2026-12-30:hello:v1"
         );
         assert_eq!(
             feed_entry_id("walkercwhite.com", "/moved/a", "2026-12-30", Some("hello"), Some("2.0.0")),
-            "urn:seshao:hello:v2"
+            "tag:walkercwhite.com,2026-12-30:hello:v2"
         );
         assert_eq!(
             feed_entry_id("walkercwhite.com", "/notes/a", "2026-12-30", None, Some("2.1.0")),

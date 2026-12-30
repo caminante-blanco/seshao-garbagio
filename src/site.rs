@@ -671,7 +671,7 @@ mod tests {
         };
         assert_eq!(*mime, "application/atom+xml; charset=utf-8");
         let atom = std::str::from_utf8(bytes).unwrap();
-        assert!(atom.contains("urn:seshao:post-1:v2"));
+        assert!(atom.contains("tag:walkercwhite.com,2026-12-29:post-1:v2"));
         assert!(atom.contains("https://walkercwhite.com/second"));
         assert!(!atom.contains("<title>Home</title>"));
 
@@ -680,14 +680,14 @@ mod tests {
         };
         assert_eq!(*rmime, "application/rss+xml; charset=utf-8");
         let rss = std::str::from_utf8(rbytes).unwrap();
-        assert!(rss.contains("urn:seshao:post-1:v2"));
+        assert!(rss.contains("tag:walkercwhite.com,2026-12-29:post-1:v2"));
 
         // Ancestor and nested directory feeds both contain notes/2026/first.seshao.
         let Some(StaticEntry::InMemory { bytes: nbytes, .. }) = site.get_static("/notes/atom.xml") else {
             panic!("missing /notes/atom.xml");
         };
         let notes_atom = std::str::from_utf8(nbytes).unwrap();
-        assert!(notes_atom.contains("urn:seshao:post-1:v2"));
+        assert!(notes_atom.contains("tag:walkercwhite.com,2026-12-29:post-1:v2"));
         assert!(!notes_atom.contains("Body two"));
         assert!(site.get_static("/notes/2026/atom.xml").is_some());
 
