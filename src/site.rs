@@ -216,6 +216,14 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
             bytes: Arc::from(root_rss.into_bytes().into_boxed_slice()),
         },
     );
+    let root_gmi = render::feed::render_gemfeed(&cfg.site_title, feed_host, &all_feed_items);
+    static_files.insert(
+        "/feed.gmi".to_string(),
+        StaticEntry::InMemory {
+            mime: "text/gemini; charset=utf-8",
+            bytes: Arc::from(root_gmi.into_bytes().into_boxed_slice()),
+        },
+    );
     for (dir_key, mut items) in dir_feed_items {
         items.sort_by(|a, b| {
             b.created_at
@@ -250,6 +258,15 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
             StaticEntry::InMemory {
                 mime: "application/rss+xml; charset=utf-8",
                 bytes: Arc::from(rss_xml.into_bytes().into_boxed_slice()),
+            },
+        );
+        let gmi_path = format!("{dir_key}/feed.gmi");
+        let gmi_feed = render::feed::render_gemfeed(&feed_title, feed_host, &items);
+        static_files.insert(
+            gmi_path,
+            StaticEntry::InMemory {
+                mime: "text/gemini; charset=utf-8",
+                bytes: Arc::from(gmi_feed.into_bytes().into_boxed_slice()),
             },
         );
     }
@@ -632,6 +649,15 @@ mod tests {
         let notes_atom = std::str::from_utf8(nbytes).unwrap();
         assert!(notes_atom.contains("urn:seshao:post-1:v2"));
         assert!(!notes_atom.contains("Body two"));
+
+        // Gemfeed exists at root and per directory.
+        let Some(StaticEntry::InMemory { mime: gmime, bytes: gbytes }) = site.get_static("/feed.gmi") else {
+            panic!("missing /feed.gmi");
+        };
+        assert_eq!(*gmime, "text/gemini; charset=utf-8");
+        let gmi = std::str::from_utf8(gbytes).unwrap();
+        assert!(gmi.contains("=> gemini://walkercwhite.com/notes/first 2026-12-29 First"));
+        assert!(site.get_static("/notes/feed.gmi").is_some());
 
         // Duplicate :-id must fail the build-time linter.
         fs::write(

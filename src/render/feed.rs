@@ -40,14 +40,17 @@ pub fn feed_entry_id(
 ) -> String {
     if let Some(id) = raw_id.map(str::trim).filter(|s| !s.is_empty()) {
         let major = major_version(version);
-        return format!("urn:seshao:{id}:v{major}");
+        return format!("urn:seshao:{}:v{major}", encode_uri_component(id));
     }
     if let Some(ver) = version.map(str::trim).filter(|s| !s.is_empty()) {
         let date_only = created_at.split('T').next().unwrap_or(created_at).trim();
         let major = major_version(Some(ver));
-        return format!("tag:{host},{date_only}:{stem}:v{major}");
+        return format!(
+            "tag:{host},{date_only}:{}:v{major}",
+            encode_uri_path(stem)
+        );
     }
-    format!("https://{host}{stem}")
+    format!("https://{host}{}", encode_uri_path(stem))
 }
 
 /// Build a `FeedItem` from a `.seshao` document. Returns `None` if `:-created-at` is absent.
@@ -67,7 +70,7 @@ pub fn build_feed_item(
     let title = doc
         .title()
         .unwrap_or_else(|| stem.rsplit('/').next().unwrap_or(stem).to_string());
-    let link = format!("https://{host}{stem}");
+    let link = format!("https://{host}{}", encode_uri_path(stem));
     let id = feed_entry_id(host, stem, &created_at, raw_id.as_deref(), version.as_deref());
     let updated_rfc3339 = format_rfc3339(&created_at);
     let pub_date_rfc2822 = format_rfc2822(&created_at);
@@ -171,15 +174,86 @@ pub fn render_rss(title: &str, site_url: &str, feed_url: &str, items: &[FeedItem
     out
 }
 
+/// Render a Gemfeed (`text/gemini`) index of entries newest first.
+pub fn render_gemfeed(title: &str, host: &str, items: &[FeedItem]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# {title}\n\n"));
+    for item in items {
+        let date_only = item
+            .created_at
+            .split('T')
+            .next()
+            .unwrap_or(&item.created_at)
+            .trim();
+        let gmi_link = item
+            .link
+            .strip_prefix(&format!("https://{host}"))
+            .map(|p| format!("gemini://{host}{p}"))
+            .unwrap_or_else(|| item.link.clone());
+        let label = item.title.replace(['\r', '\n'], " ");
+        out.push_str(&format!("=> {gmi_link} {date_only} {label}\n"));
+    }
+    out
+}
+
+fn split_time_and_tz(time_with_tz: &str) -> (&str, String) {
+    let t = time_with_tz.trim();
+    if let Some(base) = t.strip_suffix(['Z', 'z']) {
+        return (strip_fractional(base), "+0000".to_string());
+    }
+    if let Some((base, off)) = t.rsplit_once('+') {
+        return (strip_fractional(base), format_tz_offset('+', off));
+    }
+    if let Some((base, off)) = t.rsplit_once('-') {
+        return (strip_fractional(base), format_tz_offset('-', off));
+    }
+    (strip_fractional(t), "+0000".to_string())
+}
+
+fn strip_fractional(hms: &str) -> &str {
+    hms.split('.').next().unwrap_or(hms)
+}
+
+fn format_tz_offset(sign: char, off: &str) -> String {
+    let clean: String = off.chars().filter(|c| c.is_ascii_digit()).collect();
+    if clean.len() == 4 {
+        format!("{sign}{clean}")
+    } else if clean.len() == 2 {
+        format!("{sign}{clean}00")
+    } else {
+        "+0000".to_string()
+    }
+}
+
+fn is_valid_date_prefix(date_part: &str) -> bool {
+    let bytes = date_part.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let y = date_part[0..4].parse::<i32>().ok();
+    let m = date_part[5..7].parse::<u32>().ok();
+    let d = date_part[8..10].parse::<u32>().ok();
+    match (y, m, d) {
+        (Some(_), Some(m), Some(d)) => (1..=12).contains(&m) && (1..=31).contains(&d),
+        _ => false,
+    }
+}
+
 fn format_rfc3339(date: &str) -> String {
     let d = date.trim();
-    if d.contains('T') {
-        if d.ends_with('Z') || d.contains('+') {
+    if let Some((date_part, time_part)) = d.split_once('T') {
+        if !is_valid_date_prefix(date_part) {
+            return "1970-01-01T00:00:00Z".to_string();
+        }
+        let has_tz = time_part.ends_with(['Z', 'z'])
+            || time_part.contains('+')
+            || time_part.contains('-');
+        if has_tz {
             d.to_string()
         } else {
             format!("{d}Z")
         }
-    } else if d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-' {
+    } else if is_valid_date_prefix(d) {
         format!("{d}T00:00:00Z")
     } else {
         "1970-01-01T00:00:00Z".to_string()
@@ -188,27 +262,23 @@ fn format_rfc3339(date: &str) -> String {
 
 fn format_rfc2822(date: &str) -> String {
     let d = date.trim();
-    let date_part = d.split('T').next().unwrap_or(d);
-    let mut parts = date_part.split('-');
-    let (Some(ys), Some(ms), Some(ds)) = (parts.next(), parts.next(), parts.next()) else {
-        return "Thu, 01 Jan 1970 00:00:00 +0000".to_string();
+    let (date_part, time_with_tz) = match d.split_once('T') {
+        Some((dp, tp)) => (dp, tp),
+        None => (d, "00:00:00Z"),
     };
-    let (Ok(y), Ok(m), Ok(day)) = (ys.parse::<i32>(), ms.parse::<u32>(), ds.parse::<u32>()) else {
+    if !is_valid_date_prefix(date_part) {
         return "Thu, 01 Jan 1970 00:00:00 +0000".to_string();
-    };
+    }
+    let y = date_part[0..4].parse::<i32>().unwrap();
+    let m = date_part[5..7].parse::<u32>().unwrap();
+    let day = date_part[8..10].parse::<u32>().unwrap();
     let months = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    if !(1..=12).contains(&m) || !(1..=31).contains(&day) {
-        return "Thu, 01 Jan 1970 00:00:00 +0000".to_string();
-    }
     let wd = weekday_name(y, m, day);
-    let time_part = d
-        .split_once('T')
-        .map(|(_, t)| t.trim_end_matches('Z').split('+').next().unwrap_or("00:00:00"))
-        .unwrap_or("00:00:00");
+    let (hms, tz) = split_time_and_tz(time_with_tz);
     format!(
-        "{wd}, {day:02} {} {y:04} {time_part} +0000",
+        "{wd}, {day:02} {} {y:04} {hms} {tz}",
         months[(m - 1) as usize]
     )
 }
@@ -224,12 +294,43 @@ fn weekday_name(mut y: i32, m: u32, d: u32) -> &'static str {
     NAMES[idx as usize]
 }
 
+fn encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn encode_uri_path(path: &str) -> String {
+    path.split('/')
+        .map(encode_uri_component)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        // Strip characters forbidden in XML 1.0 (control chars except \t, \n, \r).
+        let cp = c as u32;
+        if cp <= 0x08 || cp == 0x0B || cp == 0x0C || (0x0E..=0x1F).contains(&cp) {
+            continue;
+        }
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -255,14 +356,51 @@ mod tests {
             "tag:walkercwhite.com,2026-12-30:/notes/a:v2"
         );
         assert_eq!(
-            feed_entry_id("walkercwhite.com", "/notes/a", "2026-12-30", None, None),
-            "https://walkercwhite.com/notes/a"
+            feed_entry_id("walkercwhite.com", "/notes/my post", "2026-12-30", None, None),
+            "https://walkercwhite.com/notes/my%20post"
         );
     }
 
     #[test]
-    fn formats_dates_rfc3339_and_rfc2822() {
+    fn formats_dates_rfc3339_and_rfc2822_including_offsets() {
         assert_eq!(format_rfc3339("2026-12-30"), "2026-12-30T00:00:00Z");
-        assert_eq!(format_rfc2822("2026-12-30"), "Wed, 30 Dec 2026 00:00:00 +0000");
+        assert_eq!(
+            format_rfc3339("2026-12-30T12:00:00-06:00"),
+            "2026-12-30T12:00:00-06:00"
+        );
+        assert_eq!(
+            format_rfc2822("2026-12-30"),
+            "Wed, 30 Dec 2026 00:00:00 +0000"
+        );
+        assert_eq!(
+            format_rfc2822("2026-12-30T12:00:00.123-06:00"),
+            "Wed, 30 Dec 2026 12:00:00 -0600"
+        );
+        assert_eq!(
+            format_rfc2822("2026-12-30T12:00:00+02:00"),
+            "Wed, 30 Dec 2026 12:00:00 +0200"
+        );
+        assert_eq!(format_rfc3339("not-a-date"), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn escape_xml_strips_illegal_control_chars() {
+        assert_eq!(escape_xml("a\x00b\x0bc\td\n"), "abc\td\n");
+    }
+
+    #[test]
+    fn renders_gemfeed_links() {
+        let items = vec![FeedItem {
+            id: "urn:seshao:p1:v1".into(),
+            link: "https://walkercwhite.com/notes/hi".into(),
+            title: "Hello\nWorld".into(),
+            created_at: "2026-12-30T12:00:00Z".into(),
+            updated_rfc3339: "2026-12-30T12:00:00Z".into(),
+            pub_date_rfc2822: "Wed, 30 Dec 2026 12:00:00 +0000".into(),
+            html_content: "<p>Hi</p>".into(),
+        }];
+        let gmi = render_gemfeed("SESHAO", "walkercwhite.com", &items);
+        assert!(gmi.contains("# SESHAO\n\n"));
+        assert!(gmi.contains("=> gemini://walkercwhite.com/notes/hi 2026-12-30 Hello World\n"));
     }
 }
