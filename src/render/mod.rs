@@ -1,4 +1,5 @@
 pub mod ansi;
+pub mod feed;
 pub mod finger;
 pub mod gemini;
 pub mod gopher;

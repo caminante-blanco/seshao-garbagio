@@ -329,6 +329,30 @@ fn has_block_child(nodes: &[Node]) -> bool {
     })
 }
 
+pub fn render_body_fragment(doc: &Document, cfg: &Config) -> String {
+    let mut ctx = HtmlCtx {
+        cfg,
+        notes: Vec::new(),
+        in_para: false,
+    };
+    let mut body = String::new();
+    ctx.render_nodes(&doc.body, &mut body, true);
+    ctx.close_p(&mut body);
+
+    if !ctx.notes.is_empty() {
+        body.push_str("<hr>\n<section class=\"footnotes\">\n<ol>\n");
+        let notes = std::mem::take(&mut ctx.notes);
+        for (idx, note_nodes) in notes.iter().enumerate() {
+            let n = idx + 1;
+            body.push_str(&format!("<li id=\"fn-{n}\">"));
+            ctx.render_nodes(note_nodes, &mut body, false);
+            body.push_str(&format!(" <a href=\"#fnref-{n}\">↩</a></li>\n"));
+        }
+        body.push_str("</ol>\n</section>\n");
+    }
+    body
+}
+
 pub fn render_document(doc: &Document, cfg: &Config) -> String {
     let title = doc
         .title()
@@ -365,29 +389,10 @@ pub fn render_document(doc: &Document, cfg: &Config) -> String {
         page_theme_css.push_str(" }\n");
     }
 
-    let mut ctx = HtmlCtx {
-        cfg,
-        notes: Vec::new(),
-        in_para: false,
-    };
-    let mut body = String::new();
-    ctx.render_nodes(&doc.body, &mut body, true);
-    ctx.close_p(&mut body);
-
-    if !ctx.notes.is_empty() {
-        body.push_str("<hr>\n<section class=\"footnotes\">\n<ol>\n");
-        let notes = std::mem::take(&mut ctx.notes);
-        for (idx, note_nodes) in notes.iter().enumerate() {
-            let n = idx + 1;
-            body.push_str(&format!("<li id=\"fn-{n}\">"));
-            ctx.render_nodes(note_nodes, &mut body, false);
-            body.push_str(&format!(" <a href=\"#fnref-{n}\">↩</a></li>\n"));
-        }
-        body.push_str("</ol>\n</section>\n");
-    }
+    let body = render_body_fragment(doc, cfg);
 
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n  <link rel=\"stylesheet\" href=\"/fonts/fonts.css\">\n  <title>{}</title>\n{}  <style>\n    body {{ max-width: 72ch; margin: 2rem auto; padding: 0 1rem; font-family: system-ui, sans-serif; line-height: 1.55; }}\n{}    a {{ color: inherit; }}\n    hr {{ color: inherit; border: none; border-top: 1px solid currentColor; }}\n    pre {{ border: 1px solid currentColor; padding: 0.75rem; overflow-x: auto; }}\n    blockquote {{ border-left: 3px solid currentColor; margin-left: 0; padding-left: 1rem; }}\n    table {{ border-collapse: collapse; margin: 1rem 0; }}\n    th, td {{ border: 1px solid currentColor; padding: 0.35rem 0.6rem; }}\n  </style>\n</head>\n<body>\n<main>\n{}\n</main>\n</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n  <link rel=\"stylesheet\" href=\"/fonts/fonts.css\">\n  <link rel=\"alternate\" type=\"application/atom+xml\" title=\"Atom Feed\" href=\"/atom.xml\">\n  <link rel=\"alternate\" type=\"application/rss+xml\" title=\"RSS Feed\" href=\"/rss.xml\">\n  <title>{}</title>\n{}  <style>\n    body {{ max-width: 72ch; margin: 2rem auto; padding: 0 1rem; font-family: system-ui, sans-serif; line-height: 1.55; }}\n{}    a {{ color: inherit; }}\n    hr {{ color: inherit; border: none; border-top: 1px solid currentColor; }}\n    pre {{ border: 1px solid currentColor; padding: 0.75rem; overflow-x: auto; }}\n    blockquote {{ border-left: 3px solid currentColor; margin-left: 0; padding-left: 1rem; }}\n    table {{ border-collapse: collapse; margin: 1rem 0; }}\n    th, td {{ border: 1px solid currentColor; padding: 0.35rem 0.6rem; }}\n  </style>\n</head>\n<body>\n<main>\n{}\n</main>\n</body>\n</html>\n",
         escape_html(&title),
         meta_tags,
         page_theme_css,

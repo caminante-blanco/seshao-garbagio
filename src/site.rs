@@ -146,6 +146,114 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         &mut dir_subdirs,
     )?;
 
+    // Build pre-rendered Finger level views + in-memory Atom/RSS feeds (zero on-disk state).
+    // Note: `:-id` collision checking is a seshao-garbagio build-time linter, not part of SPEC.md.
+    let feed_host = cfg.public_host.as_deref().unwrap_or("localhost");
+    let site_url = format!("https://{feed_host}/");
+    let mut seen_ids: HashMap<String, String> = HashMap::new();
+    let mut all_feed_items: Vec<render::feed::FeedItem> = Vec::new();
+    let mut dir_feed_items: BTreeMap<String, Vec<render::feed::FeedItem>> = BTreeMap::new();
+
+    let mut stems_sorted: Vec<&String> = docs.keys().collect();
+    stems_sorted.sort();
+    for stem in stems_sorted {
+        let doc = &docs[stem].default;
+        if let Some(raw_id) = doc
+            .metadata
+            .get("id")
+            .map(|v| v.as_str_lossy().trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(prev_stem) = seen_ids.insert(raw_id.clone(), stem.clone()) {
+                return Err(format!(
+                    "duplicate :-id '{raw_id}' in {prev_stem}.seshao and {stem}.seshao"
+                ));
+            }
+        }
+        if let Some(item) = render::feed::build_feed_item(doc, cfg, feed_host, stem) {
+            let dir_key = match stem.rsplit_once('/') {
+                Some((parent, _)) if !parent.is_empty() => parent.to_string(),
+                _ => String::new(),
+            };
+            if !dir_key.is_empty() {
+                dir_feed_items
+                    .entry(dir_key)
+                    .or_default()
+                    .push(item.clone());
+            }
+            all_feed_items.push(item);
+        }
+    }
+
+    all_feed_items.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.link.cmp(&b.link))
+    });
+    let root_atom = render::feed::render_atom(
+        &cfg.site_title,
+        &site_url,
+        &format!("https://{feed_host}/atom.xml"),
+        &all_feed_items,
+    );
+    static_files.insert(
+        "/atom.xml".to_string(),
+        StaticEntry::InMemory {
+            mime: "application/atom+xml; charset=utf-8",
+            bytes: Arc::from(root_atom.into_bytes().into_boxed_slice()),
+        },
+    );
+    let root_rss = render::feed::render_rss(
+        &cfg.site_title,
+        &site_url,
+        &format!("https://{feed_host}/rss.xml"),
+        &all_feed_items,
+    );
+    static_files.insert(
+        "/rss.xml".to_string(),
+        StaticEntry::InMemory {
+            mime: "application/rss+xml; charset=utf-8",
+            bytes: Arc::from(root_rss.into_bytes().into_boxed_slice()),
+        },
+    );
+    for (dir_key, mut items) in dir_feed_items {
+        items.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.link.cmp(&b.link))
+        });
+        let feed_title = format!("{} — {dir_key}", cfg.site_title);
+        let dir_url = format!("https://{feed_host}{dir_key}/");
+        let atom_path = format!("{dir_key}/atom.xml");
+        let atom_xml = render::feed::render_atom(
+            &feed_title,
+            &dir_url,
+            &format!("https://{feed_host}{atom_path}"),
+            &items,
+        );
+        static_files.insert(
+            atom_path,
+            StaticEntry::InMemory {
+                mime: "application/atom+xml; charset=utf-8",
+                bytes: Arc::from(atom_xml.into_bytes().into_boxed_slice()),
+            },
+        );
+        let rss_path = format!("{dir_key}/rss.xml");
+        let rss_xml = render::feed::render_rss(
+            &feed_title,
+            &dir_url,
+            &format!("https://{feed_host}{rss_path}"),
+            &items,
+        );
+        static_files.insert(
+            rss_path,
+            StaticEntry::InMemory {
+                mime: "application/rss+xml; charset=utf-8",
+                bytes: Arc::from(rss_xml.into_bytes().into_boxed_slice()),
+            },
+        );
+    }
+
     // Build pre-rendered Finger level views for every indexed directory.
     let mut finger_levels: HashMap<String, String> = HashMap::new();
     let all_dir_keys: Vec<String> = dirs.keys().cloned().collect();
@@ -450,6 +558,89 @@ mod tests {
         assert!(doc.get(Some("nonexistent")).is_none());
         // Finger level view is pre-rendered.
         assert!(site.finger_levels.get("").unwrap().contains("Hello"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builds_atom_and_rss_feeds_and_lints_duplicate_ids() {
+        let tmp = std::env::temp_dir().join(format!("seshao_feed_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("notes")).unwrap();
+        // Undated page must be excluded from feeds.
+        fs::write(tmp.join("index.seshao"), "(metadata :-title [Home])\n(text [Hi])\n").unwrap();
+        // Dated post with :-id and semver.
+        fs::write(
+            tmp.join("notes/first.seshao"),
+            "(metadata :-title [First] :-created-at (= 2026-12-29) :-id [post-1] :-version [2.1.0])\n(text [Body one])\n",
+        )
+        .unwrap();
+        // Dated post without :-id falls back to canonical URL.
+        fs::write(
+            tmp.join("second.seshao"),
+            "(metadata :-title [Second] :-created-at (= 2026-12-30))\n(text [Body two])\n",
+        )
+        .unwrap();
+
+        let cfg = Config {
+            content_root: tmp.canonicalize().unwrap(),
+            http_socket: None,
+            https_socket: None,
+            gopher_socket: None,
+            finger_socket: None,
+            spartan_socket: None,
+            gemini_socket: None,
+            ansi_socket: None,
+            ssh_socket: None,
+            https_cert: None,
+            https_key: None,
+            gemini_cert: None,
+            gemini_key: None,
+            ssh_host_key: None,
+            acme_webroot: None,
+            site_title: "Test".to_string(),
+            public_host: Some("walkercwhite.com".to_string()),
+            seshao_prefix: "/s".to_string(),
+            max_connections: 100,
+            max_http_connections: 100,
+            max_other_connections: 100,
+            max_ssh_connections: 100,
+            custom_logic: CustomLogicConfig::default(),
+        };
+
+        let site = build_site(&cfg, "finger://walkercwhite.com").unwrap();
+        let Some(StaticEntry::InMemory { mime, bytes }) = site.get_static("/atom.xml") else {
+            panic!("missing /atom.xml");
+        };
+        assert_eq!(*mime, "application/atom+xml; charset=utf-8");
+        let atom = std::str::from_utf8(bytes).unwrap();
+        assert!(atom.contains("urn:seshao:post-1:v2"));
+        assert!(atom.contains("https://walkercwhite.com/second"));
+        assert!(!atom.contains("<title>Home</title>"));
+
+        let Some(StaticEntry::InMemory { mime: rmime, bytes: rbytes }) = site.get_static("/rss.xml") else {
+            panic!("missing /rss.xml");
+        };
+        assert_eq!(*rmime, "application/rss+xml; charset=utf-8");
+        let rss = std::str::from_utf8(rbytes).unwrap();
+        assert!(rss.contains("urn:seshao:post-1:v2"));
+
+        // Per-directory feed contains only notes/ posts.
+        let Some(StaticEntry::InMemory { bytes: nbytes, .. }) = site.get_static("/notes/atom.xml") else {
+            panic!("missing /notes/atom.xml");
+        };
+        let notes_atom = std::str::from_utf8(nbytes).unwrap();
+        assert!(notes_atom.contains("urn:seshao:post-1:v2"));
+        assert!(!notes_atom.contains("Body two"));
+
+        // Duplicate :-id must fail the build-time linter.
+        fs::write(
+            tmp.join("dup.seshao"),
+            "(metadata :-title [Dup] :-created-at (= 2026-12-30) :-id [post-1])\n(text [Oops])\n",
+        )
+        .unwrap();
+        let err = build_site(&cfg, "finger://walkercwhite.com").unwrap_err();
+        assert!(err.contains("duplicate :-id 'post-1'"), "unexpected err: {err}");
 
         let _ = fs::remove_dir_all(&tmp);
     }
