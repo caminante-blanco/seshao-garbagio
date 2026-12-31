@@ -15,6 +15,117 @@ use std::time::SystemTime;
 /// Files up to 2 MiB are cached in RAM; larger files store a pre-validated path for streaming.
 pub const MAX_IN_MEMORY_STATIC_BYTES: usize = 2 * 1024 * 1024;
 pub const MIN_GZIP_BYTES: usize = 256;
+pub const MAX_PREBAKED_WIRE_BYTES: usize = 64 * 1024;
+pub const HTTP_KEEP_ALIVE_TIMEOUT_SECS: u64 = 15;
+pub const MAX_HTTP_REQUESTS_PER_CONN: usize = 100;
+
+pub fn cache_control_for(content_type: &str) -> &'static str {
+    if content_type.starts_with("font/") {
+        "Cache-Control: public, max-age=31536000, immutable\r\n"
+    } else if content_type.starts_with("text/css")
+        || content_type.starts_with("text/javascript")
+        || content_type.starts_with("image/")
+    {
+        "Cache-Control: public, max-age=86400\r\n"
+    } else if content_type.starts_with("application/atom+xml")
+        || content_type.starts_with("application/rss+xml")
+        || content_type.starts_with("application/feed+json")
+    {
+        "Cache-Control: public, max-age=300\r\n"
+    } else {
+        ""
+    }
+}
+
+/// Complete pre-formatted HTTP/1.1 wire responses (`headers + body`) so hot `GET` requests
+/// perform a single `write_all` of an immutable slice with zero `format!`, allocation, or copy.
+#[derive(Debug, Clone)]
+pub struct PrebakedWire {
+    pub plain_ka: Arc<[u8]>,
+    pub plain_close: Arc<[u8]>,
+    pub gz_ka: Option<Arc<[u8]>>,
+    pub gz_close: Option<Arc<[u8]>>,
+    pub not_mod_ka: Arc<[u8]>,
+    pub not_mod_close: Arc<[u8]>,
+}
+
+fn build_wire(
+    content_type: &str,
+    etag: &str,
+    cache_hdr: &str,
+    vary_hdr: &str,
+    enc_hdr: &str,
+    conn_hdr: &str,
+    payload: &[u8],
+) -> Arc<[u8]> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{enc_hdr}{vary_hdr}ETag: {etag}\r\n{cache_hdr}X-Content-Type-Options: nosniff\r\n{conn_hdr}\r\n",
+        payload.len()
+    );
+    let mut out = Vec::with_capacity(head.len() + payload.len());
+    out.extend_from_slice(head.as_bytes());
+    out.extend_from_slice(payload);
+    Arc::from(out.into_boxed_slice())
+}
+
+fn build_304(etag: &str, cache_hdr: &str, vary_hdr: &str, conn_hdr: &str) -> Arc<[u8]> {
+    let head = format!(
+        "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\n{cache_hdr}{vary_hdr}X-Content-Type-Options: nosniff\r\n{conn_hdr}\r\n"
+    );
+    Arc::from(head.into_bytes().into_boxed_slice())
+}
+
+fn prebake_wire(
+    mime: &str,
+    bytes: &[u8],
+    gzip: Option<&[u8]>,
+    etag: &str,
+) -> Option<PrebakedWire> {
+    if bytes.len() > MAX_PREBAKED_WIRE_BYTES {
+        return None;
+    }
+    let cache_hdr = cache_control_for(mime);
+    let vary_hdr = if is_compressible_mime(mime) {
+        "Vary: Accept-Encoding\r\n"
+    } else {
+        ""
+    };
+    let ka_hdr = format!(
+        "Connection: keep-alive\r\nKeep-Alive: timeout={HTTP_KEEP_ALIVE_TIMEOUT_SECS}, max={MAX_HTTP_REQUESTS_PER_CONN}\r\n"
+    );
+    let close_hdr = "Connection: close\r\n";
+    let (gz_ka, gz_close) = match gzip {
+        Some(gz) => (
+            Some(build_wire(
+                mime,
+                etag,
+                cache_hdr,
+                vary_hdr,
+                "Content-Encoding: gzip\r\n",
+                &ka_hdr,
+                gz,
+            )),
+            Some(build_wire(
+                mime,
+                etag,
+                cache_hdr,
+                vary_hdr,
+                "Content-Encoding: gzip\r\n",
+                close_hdr,
+                gz,
+            )),
+        ),
+        None => (None, None),
+    };
+    Some(PrebakedWire {
+        plain_ka: build_wire(mime, etag, cache_hdr, vary_hdr, "", &ka_hdr, bytes),
+        plain_close: build_wire(mime, etag, cache_hdr, vary_hdr, "", close_hdr, bytes),
+        gz_ka,
+        gz_close,
+        not_mod_ka: build_304(etag, cache_hdr, vary_hdr, &ka_hdr),
+        not_mod_close: build_304(etag, cache_hdr, vary_hdr, close_hdr),
+    })
+}
 
 pub fn is_compressible_mime(content_type: &str) -> bool {
     content_type.starts_with("text/")
@@ -53,6 +164,7 @@ pub struct PreparedBody {
     pub bytes: Arc<[u8]>,
     pub gzip: Option<Arc<[u8]>>,
     pub etag: String,
+    pub prebaked: Option<PrebakedWire>,
 }
 
 impl PreparedBody {
@@ -63,10 +175,12 @@ impl PreparedBody {
         } else {
             None
         };
+        let prebaked = prebake_wire(mime, &bytes, gzip.as_deref(), &etag);
         Self {
             bytes: Arc::from(bytes.into_boxed_slice()),
             gzip,
             etag,
+            prebaked,
         }
     }
 }
@@ -138,6 +252,7 @@ pub enum StaticEntry {
         bytes: Arc<[u8]>,
         gzip: Option<Arc<[u8]>>,
         etag: String,
+        prebaked: Option<PrebakedWire>,
     },
     /// Pre-validated canonical path strictly inside `content_root` (never built from request input).
     OnDisk {
@@ -316,6 +431,7 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
                 bytes: prepared.bytes,
                 gzip: prepared.gzip,
                 etag: prepared.etag,
+                prebaked: prepared.prebaked,
             },
         );
     };
@@ -734,6 +850,7 @@ fn walk_dir(
                     bytes: prepared.bytes,
                     gzip: prepared.gzip,
                     etag: prepared.etag,
+                    prebaked: prepared.prebaked,
                 }
             } else {
                 StaticEntry::OnDisk {
