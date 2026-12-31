@@ -157,21 +157,21 @@ impl Handler for SeshaoSshHandler {
 
     // Anonymous read-only browsing (no account required).
     async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
-        println!(
+        crate::log_access(format!(
             "proto=ssh ip={} event=auth_none user=\"{}\"",
             self.peer_ip,
             crate::sanitize_log(user, crate::MAX_LOG_LEN)
-        );
+        ));
         Ok(Auth::Accept)
     }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
-        println!(
+        crate::log_access(format!(
             "proto=ssh ip={} event=auth_password user=\"{}\" pass=\"{}\"",
             self.peer_ip,
             crate::sanitize_log(user, crate::MAX_LOG_LEN / 2),
             crate::sanitize_log(password, crate::MAX_LOG_LEN / 2)
-        );
+        ));
         Ok(Auth::Accept)
     }
 
@@ -180,13 +180,13 @@ impl Handler for SeshaoSshHandler {
         user: &str,
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        println!(
+        crate::log_access(format!(
             "proto=ssh ip={} event=auth_publickey user=\"{}\" alg=\"{}\" fp=\"{}\"",
             self.peer_ip,
             crate::sanitize_log(user, crate::MAX_LOG_LEN / 2),
             crate::sanitize_log(key.algorithm.as_str(), crate::MAX_LOG_LEN / 2),
             key.public_key.fingerprint(russh::keys::HashAlg::Sha256)
-        );
+        ));
         Ok(Auth::Accept)
     }
 
@@ -215,13 +215,13 @@ impl Handler for SeshaoSshHandler {
         _modes: &[(Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        println!(
+        crate::log_access(format!(
             "proto=ssh ip={} event=pty term=\"{}\" size={}x{}",
             self.peer_ip,
             crate::sanitize_log(term, crate::MAX_LOG_LEN),
             col_width,
             row_height
-        );
+        ));
         session.channel_success(channel)?;
         Ok(())
     }
@@ -231,7 +231,7 @@ impl Handler for SeshaoSshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        println!("proto=ssh ip={} event=shell", self.peer_ip);
+        crate::log_access(format!("proto=ssh ip={} event=shell", self.peer_ip));
         session.channel_success(channel)?;
         self.render_current(channel, session, None)?;
         Ok(())
@@ -253,11 +253,11 @@ impl Handler for SeshaoSshHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let cmd = String::from_utf8_lossy(data);
-        println!(
+        crate::log_access(format!(
             "proto=ssh ip={} event=exec cmd=\"{}\"",
             self.peer_ip,
             crate::sanitize_log(&cmd, crate::MAX_LOG_LEN)
-        );
+        ));
         session.channel_failure(channel)?;
         let _ = session.close(channel);
         self.sessions.remove(&channel);
@@ -270,11 +270,11 @@ impl Handler for SeshaoSshHandler {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        println!(
+        crate::log_access(format!(
             "proto=ssh ip={} event=subsystem name=\"{}\"",
             self.peer_ip,
             crate::sanitize_log(name, crate::MAX_LOG_LEN)
-        );
+        ));
         session.channel_failure(channel)?;
         let _ = session.close(channel);
         self.sessions.remove(&channel);
@@ -392,11 +392,11 @@ impl Handler for SeshaoSshHandler {
             if !self.sessions.contains_key(&channel) {
                 break;
             }
-            println!(
+            crate::log_access(format!(
                 "proto=ssh ip={} event=input cmd=\"{}\"",
                 self.peer_ip,
                 crate::sanitize_log(&cmd, crate::MAX_LOG_LEN)
-            );
+            ));
             self.handle_command(channel, &cmd, session)?;
         }
         Ok(())
@@ -451,7 +451,7 @@ pub async fn run_ssh(
             continue;
         };
         let peer_ip = peer_addr.ip().to_canonical().to_string();
-        println!("proto=ssh ip={peer_ip} connect");
+        crate::log_access(format!("proto=ssh ip={peer_ip} connect"));
         let handler = SeshaoSshHandler {
             cfg: Arc::clone(&cfg),
             site: site.clone(),

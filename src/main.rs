@@ -16,7 +16,8 @@ use seshao_garbagio::telnet::{TelnetEvent, TelnetParser};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -36,6 +37,98 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_TELNET_CMD_LEN: usize = 256;
 // Keep single log lines under Docker's 16 KiB journald log-driver chunk limit.
 pub(crate) const MAX_LOG_LEN: usize = 15 * 1024;
+const ACCESS_LOG_QUEUE_CAP: usize = 4096;
+const ACCESS_LOG_BATCH_MAX_BYTES: usize = 64 * 1024;
+const ACCESS_LOG_BATCH_MAX_LINES: usize = 256;
+
+struct AccessLogger {
+    tx: std::sync::mpsc::SyncSender<String>,
+    dropped: Arc<AtomicU64>,
+}
+
+fn access_logger() -> &'static AccessLogger {
+    static LOGGER: OnceLock<AccessLogger> = OnceLock::new();
+    LOGGER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(ACCESS_LOG_QUEUE_CAP);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped_bg = Arc::clone(&dropped);
+        let _ = std::thread::Builder::new()
+            .name("seshao-logger".to_string())
+            .spawn(move || {
+                use std::io::Write;
+                let stdout = std::io::stdout();
+                let mut batch = String::with_capacity(ACCESS_LOG_BATCH_MAX_BYTES);
+                while let Ok(first) = rx.recv() {
+                    batch.clear();
+                    batch.push_str(&first);
+                    batch.push('\n');
+                    let mut count = 1usize;
+                    while count < ACCESS_LOG_BATCH_MAX_LINES
+                        && batch.len() < ACCESS_LOG_BATCH_MAX_BYTES
+                    {
+                        match rx.try_recv() {
+                            Ok(line) => {
+                                batch.push_str(&line);
+                                batch.push('\n');
+                                count += 1;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let d = dropped_bg.swap(0, Ordering::Relaxed);
+                    if d > 0 {
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut batch,
+                            format_args!("event=log_dropped count={d}\n"),
+                        );
+                    }
+                    let mut lock = stdout.lock();
+                    let _ = lock.write_all(batch.as_bytes());
+                    let _ = lock.flush();
+                }
+            });
+        AccessLogger { tx, dropped }
+    })
+}
+
+/// Enqueue an access log line without blocking Tokio worker threads.
+/// Drops lines and emits `event=log_dropped count=<N>` if the bounded queue overflows.
+pub(crate) fn log_access(line: String) {
+    let logger = access_logger();
+    if logger.tx.try_send(line).is_err() {
+        logger.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn push_json_str(out: &mut String, s: &str, max_len: usize) {
+    out.push('"');
+    let mut written = 0usize;
+    for ch in s.chars() {
+        if written >= max_len {
+            out.push_str("...");
+            break;
+        }
+        match ch {
+            '"' => {
+                out.push_str("\\\"");
+                written += 1;
+            }
+            '\\' => {
+                out.push_str("\\\\");
+                written += 1;
+            }
+            c if c.is_control() => {
+                out.push(' ');
+                written += 1;
+            }
+            c => {
+                out.push(c);
+                written += c.len_utf8();
+            }
+        }
+    }
+    out.push('"');
+}
 
 /// Handle to the current immutable virtual `Site` snapshot.
 pub type SiteHandle = Arc<RwLock<Arc<Site>>>;
@@ -746,22 +839,6 @@ async fn run_https(
     }
 }
 
-fn sanitize_hdr_val(s: &str, max_len: usize) -> String {
-    let mut out = String::with_capacity(s.len().min(max_len));
-    for ch in s.chars() {
-        if out.len() >= max_len {
-            out.push_str("...");
-            break;
-        }
-        if ch.is_control() {
-            out.push(' ');
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
 pub(crate) fn sanitize_log(s: &str, max_len: usize) -> String {
     let mut out = String::with_capacity(s.len().min(max_len));
     for ch in s.chars() {
@@ -900,7 +977,8 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         let mut conn_keep_alive = false;
         let mut req_accepts_gzip = false;
         let mut req_if_none_match: Option<String> = None;
-        let mut logged_headers = serde_json::Map::new();
+        let mut headers_json = String::with_capacity(256);
+        headers_json.push('{');
         let mut logged_hdr_bytes = 0usize;
         let hdr_deadline = tokio::time::Instant::now() + READ_TIMEOUT;
         loop {
@@ -959,17 +1037,21 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                             req_if_none_match = Some(val.to_string());
                         }
                         if logged_hdr_bytes < 2048 {
-                            let clean_k = sanitize_hdr_val(key, 64);
-                            let clean_v = if key.eq_ignore_ascii_case("authorization")
+                            if headers_json.len() > 1 {
+                                headers_json.push(',');
+                            }
+                            let before = headers_json.len();
+                            push_json_str(&mut headers_json, key, 64);
+                            headers_json.push(':');
+                            if key.eq_ignore_ascii_case("authorization")
                                 || key.eq_ignore_ascii_case("proxy-authorization")
                                 || key.eq_ignore_ascii_case("cookie")
                             {
-                                "[redacted]".to_string()
+                                headers_json.push_str("\"[redacted]\"");
                             } else {
-                                sanitize_hdr_val(val, 512)
-                            };
-                            logged_hdr_bytes += clean_k.len() + clean_v.len();
-                            logged_headers.insert(clean_k, serde_json::Value::String(clean_v));
+                                push_json_str(&mut headers_json, val, 512);
+                            }
+                            logged_hdr_bytes += headers_json.len() - before;
                         }
                     }
                 }
@@ -977,11 +1059,11 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
 
-        let headers_json = serde_json::Value::Object(logged_headers).to_string();
-        println!(
+        headers_json.push('}');
+        log_access(format!(
             "proto={scheme} ip={peer_ip} req=\"{}\" headers={headers_json}",
             sanitize_log(request_line.trim(), MAX_LOG_LEN)
-        );
+        ));
 
         let parts: Vec<&str> = request_line.split_whitespace().collect();
         if parts.len() < 2 {
@@ -1452,12 +1534,12 @@ async fn handle_gopher(
         Ok(Some(l)) => l,
         Ok(None) => "/".to_string(),
         Err(_) => {
-            println!("proto=gopher ip={peer_ip} req=\"<bad-request>\"");
+            log_access(format!("proto=gopher ip={peer_ip} req=\"<bad-request>\""));
             let err = render::gopher::render_error("Bad request", &host, port);
             return write_all_timed(&mut writer, err.as_bytes()).await;
         }
     };
-    println!("proto=gopher ip={peer_ip} req=\"{}\"", sanitize_log(selector.trim(), MAX_LOG_LEN));
+    log_access(format!("proto=gopher ip={peer_ip} req=\"{}\"", sanitize_log(selector.trim(), MAX_LOG_LEN)));
     let selector = selector.trim_end_matches(['\r', '\n']).trim();
     let selector = if selector.is_empty() { "/" } else { selector };
     let with_wrapper = extract_with_param(selector);
@@ -1544,12 +1626,12 @@ async fn handle_finger(
         Ok(Some(l)) => l,
         Ok(None) => String::new(),
         Err(_) => {
-            println!("proto=finger ip={peer_ip} req=\"<bad-request>\"");
+            log_access(format!("proto=finger ip={peer_ip} req=\"<bad-request>\""));
             return write_all_timed(&mut writer, b"Bad request.\r\n").await;
         }
     };
     let trimmed = query.trim();
-    println!("proto=finger ip={peer_ip} req=\"{}\"", sanitize_log(trimmed, MAX_LOG_LEN));
+    log_access(format!("proto=finger ip={peer_ip} req=\"{}\"", sanitize_log(trimmed, MAX_LOG_LEN)));
     let cleaned = if trimmed == "/W" {
         ""
     } else if let Some(rest) = trimmed.strip_prefix("/W")
@@ -1685,15 +1767,15 @@ async fn handle_spartan(
     let line = match read_line_limited(&mut buf, MAX_REQUEST_LINE_BYTES).await {
         Ok(Some(l)) => l,
         Ok(None) => {
-            println!("proto=spartan ip={peer_ip} req=\"<eof>\"");
+            log_access(format!("proto=spartan ip={peer_ip} req=\"<eof>\""));
             return Ok(());
         }
         Err(_) => {
-            println!("proto=spartan ip={peer_ip} req=\"<bad-request>\"");
+            log_access(format!("proto=spartan ip={peer_ip} req=\"<bad-request>\""));
             return write_all_timed(&mut writer, b"4 Bad request\r\n").await;
         }
     };
-    println!("proto=spartan ip={peer_ip} req=\"{}\"", sanitize_log(line.trim(), MAX_LOG_LEN));
+    log_access(format!("proto=spartan ip={peer_ip} req=\"{}\"", sanitize_log(line.trim(), MAX_LOG_LEN)));
     let parts: Vec<&str> = line.trim_end_matches(['\r', '\n']).split(' ').collect();
     if parts.len() != 3 {
         return write_all_timed(&mut writer, b"4 Bad request\r\n").await;
@@ -1817,16 +1899,16 @@ async fn handle_gemini(
     let url = match read_line_limited(&mut buf, MAX_REQUEST_LINE_BYTES).await {
         Ok(Some(l)) => l,
         Ok(None) => {
-            println!("proto=gemini ip={peer_ip} req=\"<eof>\"");
+            log_access(format!("proto=gemini ip={peer_ip} req=\"<eof>\""));
             return Ok(());
         }
         Err(_) => {
-            println!("proto=gemini ip={peer_ip} req=\"<bad-request>\"");
+            log_access(format!("proto=gemini ip={peer_ip} req=\"<bad-request>\""));
             return write_all_timed(&mut writer, b"59 Bad request\r\n").await;
         }
     };
     let url = url.trim_end_matches(['\r', '\n']);
-    println!("proto=gemini ip={peer_ip} req=\"{}\"", sanitize_log(url, MAX_LOG_LEN));
+    log_access(format!("proto=gemini ip={peer_ip} req=\"{}\"", sanitize_log(url, MAX_LOG_LEN)));
     let rest = if url.len() >= 9 && url[..9].eq_ignore_ascii_case("gemini://") {
         &url[9..]
     } else {
@@ -1925,7 +2007,7 @@ async fn run_telnet(
         let bu = base_url.clone();
         tokio::spawn(async move {
             let _permits = (gp, pp);
-            println!("proto=telnet ip={peer_ip} connect");
+            log_access(format!("proto=telnet ip={peer_ip} connect"));
             let _ = handle_telnet(stream, c, sh, bu, peer_ip).await;
         });
     }
@@ -2085,7 +2167,7 @@ async fn handle_telnet(
         }
         if !saw_iac && let Some(path_str) = ready_cmd {
             let trimmed = path_str.trim();
-            println!("proto=telnet ip={peer_ip} req=\"{}\"", sanitize_log(trimmed, MAX_LOG_LEN));
+            log_access(format!("proto=telnet ip={peer_ip} req=\"{}\"", sanitize_log(trimmed, MAX_LOG_LEN)));
             let req_path = if trimmed.is_empty() { "/" } else { trimmed };
             let (out, _, page_bg, page_fg) =
                 render_ansi_route(&cfg, &site_handle, req_path, &base_url);
@@ -2253,10 +2335,10 @@ async fn handle_telnet(
 
         for cmd in cmds {
             let cmd = cmd.trim();
-            println!(
+            log_access(format!(
                 "proto=telnet ip={peer_ip} event=input cmd=\"{}\"",
                 sanitize_log(cmd, MAX_LOG_LEN)
-            );
+            ));
             if cmd.eq_ignore_ascii_case("q") || cmd.eq_ignore_ascii_case("quit") {
                 let bye = format!("{}Bye.\r\n", render::ansi::reset_osc_colors());
                 let _ = write_all_timed(&mut writer, bye.as_bytes()).await;
