@@ -1,8 +1,8 @@
 use crate::ast::{Document, Node, TableRow};
 use crate::config::Config;
 use crate::render::{
-    fit_table_widths, plain_text_of, rewrite_dir_seshao, rewrite_seshao_ref, wrap_cell_lines,
-    wrap_lines,
+    fit_table_widths, has_uri_scheme, plain_text_of, rewrite_dir_seshao, rewrite_seshao_ref,
+    wrap_cell_lines, wrap_lines,
 };
 
 const MAX_WIDTH: usize = 70;
@@ -188,7 +188,7 @@ impl<'a> GopherCtx<'a> {
                             '1'
                         };
                         (t, sel)
-                    } else if uri.contains("://") {
+                    } else if has_uri_scheme(uri) {
                         ('h', format!("URL:{uri}"))
                     } else {
                         ('0', uri.clone())
@@ -202,12 +202,13 @@ impl<'a> GopherCtx<'a> {
                     } else {
                         format!("Image: {alt}")
                     };
-                    let selector = if uri.contains("://") {
+                    let is_ext = has_uri_scheme(uri);
+                    let selector = if is_ext {
                         format!("URL:{uri}")
                     } else {
                         uri.clone()
                     };
-                    let item_type = if uri.contains("://") { 'h' } else { 'I' };
+                    let item_type = if is_ext { 'h' } else { 'I' };
                     let n = self.add_link(item_type, label.clone(), selector, *inline);
                     buf.push_str(&format!("[{label}][{n}]"));
                 }

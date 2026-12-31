@@ -10,6 +10,20 @@ use crate::ast::Node;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+/// Return true if `uri` begins with an RFC 3986 URI scheme (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`),
+/// e.g. `https://`, `mailto:`, `xmpp:`, `tel:`, `gemini://`.
+pub fn has_uri_scheme(uri: &str) -> bool {
+    let Some((scheme, _)) = uri.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 /// Strictly resolve a literal filesystem path inside `content_root` (no extension guessing).
 pub fn resolve_literal_path(content_root: &Path, req_path: &str) -> Option<PathBuf> {
     let trimmed = req_path

@@ -1,7 +1,8 @@
 use crate::ast::{Document, Node, TableRow};
 use crate::config::Config;
 use crate::render::{
-    fit_table_widths, plain_text_of, rewrite_seshao_ref, wrap_cell_lines, wrap_lines,
+    fit_table_widths, has_uri_scheme, plain_text_of, rewrite_seshao_ref, wrap_cell_lines,
+    wrap_lines,
 };
 
 const MAX_WIDTH: usize = 70;
@@ -325,7 +326,7 @@ impl<'a> AnsiCtx<'a> {
                             rewrite_seshao_ref(&self.cfg.seshao_prefix, uri, with.as_deref()),
                             true,
                         )
-                    } else if uri.contains("://") || uri.starts_with("mailto:") {
+                    } else if has_uri_scheme(uri) {
                         (uri.clone(), false)
                     } else {
                         let rel = if uri.starts_with('/') {
@@ -355,7 +356,7 @@ impl<'a> AnsiCtx<'a> {
                     } else {
                         format!("Image: {alt}")
                     };
-                    let (target, is_internal) = if uri.contains("://") {
+                    let (target, is_internal) = if has_uri_scheme(uri) {
                         (uri.clone(), false)
                     } else {
                         (uri.clone(), true)
