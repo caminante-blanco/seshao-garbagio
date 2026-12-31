@@ -31,6 +31,8 @@ fn err(msg: impl Into<String>) -> EvalError {
 struct MacroDef {
     name: String,
     params: Vec<String>,
+    /// Optional trailing `:rest <name>` parameter capturing 0..N extra args as thunks.
+    rest_param: Option<String>,
     pre_eval: Vec<Expr>,
     body: Expr,
     /// Snapshot of the environment *before* this macro was bound (outer-scope-until-done).
@@ -43,10 +45,19 @@ struct Thunk {
     env: Env,
 }
 
+/// An argument passed to a form/macro call, either written locally in the current scope
+/// or spliced hygienically from a caller's `:rest` parameter.
+#[derive(Debug, Clone)]
+enum CallArg<'a> {
+    Local(&'a Expr),
+    Spliced(Thunk),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Env {
     macros: HashMap<String, Arc<MacroDef>>,
     params: HashMap<String, Arc<Thunk>>,
+    rest_params: HashMap<String, Arc<Vec<Thunk>>>,
     /// Dynamically scoped value slots bound via `(* :name value)`.
     dynamics: HashMap<String, Value>,
 }
@@ -344,12 +355,36 @@ fn register_def(items: &[Expr], env: &mut Env) -> Result<(), EvalError> {
         other => return Err(err(format!("def name must be a symbol, got {other:?}"))),
     };
 
-    let params = match &items[2] {
+    let (params, rest_param) = match &items[2] {
         Expr::List(list) => {
             let mut out = Vec::with_capacity(list.len());
-            for p in list {
-                match p {
-                    Expr::Sym(s) | Expr::Atom(s) => out.push(strip_colon(s).to_string()),
+            let mut rest_param = None;
+            let mut i = 0;
+            while i < list.len() {
+                match &list[i] {
+                    Expr::Sym(s) | Expr::Atom(s) => {
+                        let name = strip_colon(s);
+                        if name == "rest" {
+                            let Some(next) = list.get(i + 1) else {
+                                return Err(err(":rest requires a trailing parameter name"));
+                            };
+                            let rest_name = match next {
+                                Expr::Sym(ns) | Expr::Atom(ns) => strip_colon(ns).to_string(),
+                                other => {
+                                    return Err(err(format!(
+                                        ":rest parameter must be a symbol, got {other:?}"
+                                    )));
+                                }
+                            };
+                            if i + 2 != list.len() {
+                                return Err(err(":rest parameter must be the last parameter"));
+                            }
+                            rest_param = Some(rest_name);
+                            break;
+                        }
+                        out.push(name.to_string());
+                        i += 1;
+                    }
                     other => {
                         return Err(err(format!(
                             "def parameter must be a symbol, got {other:?}"
@@ -357,7 +392,7 @@ fn register_def(items: &[Expr], env: &mut Env) -> Result<(), EvalError> {
                     }
                 }
             }
-            out
+            (out, rest_param)
         }
         other => return Err(err(format!("def params must be a list, got {other:?}"))),
     };
@@ -375,6 +410,7 @@ fn register_def(items: &[Expr], env: &mut Env) -> Result<(), EvalError> {
     env.define_macro(MacroDef {
         name,
         params,
+        rest_param,
         pre_eval,
         body,
         def_env: Env::new(), // replaced inside define_macro
@@ -430,6 +466,9 @@ fn eval_expr(expr: &Expr, env: &mut Env, depth: usize) -> Result<EvalResult, Eva
                 let mut t_env = thunk.env.clone();
                 return eval_expr(&thunk.expr, &mut t_env, depth + 1);
             }
+            if let Some(rest) = env.rest_params.get(a).cloned() {
+                return eval_rest_nodes(&rest, depth + 1);
+            }
             Ok(EvalResult::Val(Value::Sym(a.clone())))
         }
         Expr::Key(k) => Err(err(format!("unexpected key ':-{k}' outside key-value position"))),
@@ -441,8 +480,8 @@ fn eval_expr(expr: &Expr, env: &mut Env, depth: usize) -> Result<EvalResult, Eva
             if matches!(items[0], Expr::List(_)) {
                 let mut local_env = env.clone();
                 let mut nodes = Vec::new();
-                for child in items {
-                    match eval_expr(child, &mut local_env, depth + 1)? {
+                for arg in expand_call_args(items, env) {
+                    match eval_call_arg(&arg, &mut local_env, depth + 1)? {
                         EvalResult::Nodes(ns) => nodes.extend(ns),
                         EvalResult::Val(v) => nodes.push(Node::Text(v.as_str_lossy())),
                         EvalResult::Metadata(_) | EvalResult::Empty => {}
@@ -463,15 +502,77 @@ fn eval_expr(expr: &Expr, env: &mut Env, depth: usize) -> Result<EvalResult, Eva
                 let mut t_env = thunk.env.clone();
                 return eval_expr(&thunk.expr, &mut t_env, depth + 1);
             }
+            if let Some(rest) = env.rest_params.get(name).cloned() {
+                return eval_rest_nodes(&rest, depth + 1);
+            }
+
+            let expanded = expand_call_args(args, env);
 
             // User-defined macro invocation.
             if let Some(mac) = env.macros.get(name).cloned() {
-                return eval_macro(&mac, args, env, depth + 1);
+                return eval_macro(&mac, &expanded, env, depth + 1);
             }
 
-            eval_builtin(name, items, args, env, depth)
+            eval_builtin(name, items, args, &expanded, env, depth)
         }
     }
+}
+
+fn expand_call_args<'a>(args: &'a [Expr], env: &Env) -> Vec<CallArg<'a>> {
+    let mut out = Vec::with_capacity(args.len());
+    for expr in args {
+        if let Expr::Sym(s) | Expr::Atom(s) = expr
+            && let Some(rest) = env.rest_params.get(strip_colon(s))
+        {
+            for thunk in rest.iter() {
+                out.push(CallArg::Spliced(thunk.clone()));
+            }
+            continue;
+        }
+        out.push(CallArg::Local(expr));
+    }
+    out
+}
+
+fn eval_call_arg(
+    arg: &CallArg<'_>,
+    local_env: &mut Env,
+    depth: usize,
+) -> Result<EvalResult, EvalError> {
+    match arg {
+        CallArg::Local(expr) => eval_expr(expr, local_env, depth),
+        CallArg::Spliced(thunk) => {
+            let mut t_env = thunk.env.clone();
+            eval_expr(&thunk.expr, &mut t_env, depth)
+        }
+    }
+}
+
+fn eval_value_arg(
+    arg: &CallArg<'_>,
+    local_env: &mut Env,
+    depth: usize,
+) -> Result<Value, EvalError> {
+    match arg {
+        CallArg::Local(expr) => eval_value(expr, local_env, depth),
+        CallArg::Spliced(thunk) => {
+            let mut t_env = thunk.env.clone();
+            eval_value(&thunk.expr, &mut t_env, depth)
+        }
+    }
+}
+
+fn eval_rest_nodes(rest: &[Thunk], depth: usize) -> Result<EvalResult, EvalError> {
+    let mut nodes = Vec::new();
+    for thunk in rest {
+        let mut t_env = thunk.env.clone();
+        match eval_expr(&thunk.expr, &mut t_env, depth)? {
+            EvalResult::Nodes(ns) => nodes.extend(ns),
+            EvalResult::Val(v) => nodes.push(Node::Text(v.as_str_lossy())),
+            EvalResult::Metadata(_) | EvalResult::Empty => {}
+        }
+    }
+    Ok(EvalResult::Nodes(nodes))
 }
 
 fn eval_sym(name: &str, env: &Env, depth: usize) -> Result<EvalResult, EvalError> {
@@ -481,6 +582,9 @@ fn eval_sym(name: &str, env: &Env, depth: usize) -> Result<EvalResult, EvalError
     if let Some(thunk) = env.params.get(name).cloned() {
         let mut t_env = thunk.env.clone();
         return eval_expr(&thunk.expr, &mut t_env, depth + 1);
+    }
+    if let Some(rest) = env.rest_params.get(name).cloned() {
+        return eval_rest_nodes(&rest, depth + 1);
     }
     match name {
         "true" => Ok(EvalResult::Val(Value::Bool(true))),
@@ -492,11 +596,20 @@ fn eval_sym(name: &str, env: &Env, depth: usize) -> Result<EvalResult, EvalError
 
 fn eval_macro(
     mac: &MacroDef,
-    args: &[Expr],
+    args: &[CallArg<'_>],
     caller_env: &Env,
     depth: usize,
 ) -> Result<EvalResult, EvalError> {
-    if args.len() != mac.params.len() {
+    if mac.rest_param.is_some() {
+        if args.len() < mac.params.len() {
+            return Err(err(format!(
+                "macro ':{}' expects at least {} argument(s), got {}",
+                mac.name,
+                mac.params.len(),
+                args.len()
+            )));
+        }
+    } else if args.len() != mac.params.len() {
         return Err(err(format!(
             "macro ':{}' expects {} argument(s), got {}",
             mac.name,
@@ -534,13 +647,42 @@ fn eval_macro(
         if param == "_" {
             continue;
         }
-        mac_exec_env.params.insert(
-            param.clone(),
-            Arc::new(Thunk {
-                expr: arg.clone(),
+        let thunk = match arg {
+            CallArg::Local(expr) => Thunk {
+                expr: (*expr).clone(),
                 env: body_env.clone(),
-            }),
-        );
+            },
+            CallArg::Spliced(t) => {
+                let mut t = t.clone();
+                t.env.dynamics = body_env.dynamics.clone();
+                t
+            }
+        };
+        mac_exec_env.rest_params.remove(param);
+        mac_exec_env.params.insert(param.clone(), Arc::new(thunk));
+    }
+    if let Some(rest_name) = &mac.rest_param
+        && rest_name != "_"
+    {
+        let mut thunks = Vec::with_capacity(args.len().saturating_sub(mac.params.len()));
+        for arg in &args[mac.params.len()..] {
+            let thunk = match arg {
+                CallArg::Local(expr) => Thunk {
+                    expr: (*expr).clone(),
+                    env: body_env.clone(),
+                },
+                CallArg::Spliced(t) => {
+                    let mut t = t.clone();
+                    t.env.dynamics = body_env.dynamics.clone();
+                    t
+                }
+            };
+            thunks.push(thunk);
+        }
+        mac_exec_env.params.remove(rest_name);
+        mac_exec_env
+            .rest_params
+            .insert(rest_name.clone(), Arc::new(thunks));
     }
 
     eval_expr(&mac.body, &mut mac_exec_env, depth + 1)
@@ -578,11 +720,15 @@ fn eval_value_from_result(res: EvalResult) -> Result<Value, EvalError> {
     }
 }
 
-fn eval_children(exprs: &[Expr], env: &Env, depth: usize) -> Result<Vec<Node>, EvalError> {
+fn eval_children_args(
+    args: &[CallArg<'_>],
+    env: &Env,
+    depth: usize,
+) -> Result<Vec<Node>, EvalError> {
     let mut local_env = env.clone();
     let mut nodes = Vec::new();
-    for expr in exprs {
-        match eval_expr(expr, &mut local_env, depth + 1)? {
+    for arg in args {
+        match eval_call_arg(arg, &mut local_env, depth + 1)? {
             EvalResult::Nodes(ns) => nodes.extend(ns),
             EvalResult::Val(v) => nodes.push(Node::Text(v.as_str_lossy())),
             EvalResult::Metadata(_) | EvalResult::Empty => {}
@@ -591,34 +737,48 @@ fn eval_children(exprs: &[Expr], env: &Env, depth: usize) -> Result<Vec<Node>, E
     Ok(nodes)
 }
 
-fn split_attrs_and_rest<'a>(
-    args: &'a [Expr],
+fn eval_children(exprs: &[Expr], env: &Env, depth: usize) -> Result<Vec<Node>, EvalError> {
+    let expanded = expand_call_args(exprs, env);
+    eval_children_args(&expanded, env, depth)
+}
+
+fn split_attrs_and_rest_args<'a>(
+    args: &[CallArg<'a>],
     env: &mut Env,
     depth: usize,
-) -> Result<(BTreeMap<String, Value>, Vec<&'a Expr>), EvalError> {
+) -> Result<(BTreeMap<String, Value>, Vec<CallArg<'a>>), EvalError> {
     let mut attrs = BTreeMap::new();
     let mut rest = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if let Expr::Key(k) = &args[i] {
-            let val_expr = args
+        let key_opt = match &args[i] {
+            CallArg::Local(Expr::Key(k)) => Some(k.clone()),
+            CallArg::Spliced(t) => match &t.expr {
+                Expr::Key(k) => Some(k.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(k) = key_opt {
+            let val_arg = args
                 .get(i + 1)
                 .ok_or_else(|| err(format!("key ':-{k}' is missing a value")))?;
-            let val = eval_value(val_expr, env, depth + 1)?;
-            attrs.insert(k.clone(), val);
+            let val = eval_value_arg(val_arg, env, depth + 1)?;
+            attrs.insert(k, val);
             i += 2;
         } else {
-            rest.push(&args[i]);
+            rest.push(args[i].clone());
             i += 1;
         }
     }
     Ok((attrs, rest))
 }
 
-fn eval_builtin(
+fn eval_builtin<'a>(
     name: &str,
-    full_items: &[Expr],
-    args: &[Expr],
+    full_items: &'a [Expr],
+    _raw_args: &'a [Expr],
+    args: &[CallArg<'a>],
     env: &mut Env,
     depth: usize,
 ) -> Result<EvalResult, EvalError> {
@@ -627,23 +787,39 @@ fn eval_builtin(
             register_def(full_items, env)?;
             Ok(EvalResult::Empty)
         }
-        "*" => eval_dynamic(args, env, depth),
+        "*" => {
+            let exprs: Vec<Expr> = args
+                .iter()
+                .map(|a| match a {
+                    CallArg::Local(e) => (*e).clone(),
+                    CallArg::Spliced(t) => t.expr.clone(),
+                })
+                .collect();
+            eval_dynamic(&exprs, env, depth)
+        }
         "clear-namespace" => {
-            apply_clear_namespace(args, env)?;
+            let exprs: Vec<Expr> = args
+                .iter()
+                .map(|a| match a {
+                    CallArg::Local(e) => (*e).clone(),
+                    CallArg::Spliced(t) => t.expr.clone(),
+                })
+                .collect();
+            apply_clear_namespace(&exprs, env)?;
             Ok(EvalResult::Empty)
         }
         "+" => {
             let raw = args
                 .first()
                 .ok_or_else(|| err("'(+ ...)' requires a number argument"))?;
-            let v = eval_value(raw, env, depth + 1)?;
+            let v = eval_value_arg(raw, env, depth + 1)?;
             Ok(EvalResult::Val(Value::Number(v.as_str_lossy())))
         }
         "#" => {
             let raw = args
                 .first()
                 .ok_or_else(|| err("'(# ...)' requires a hex color argument"))?;
-            let v = eval_value(raw, env, depth + 1)?;
+            let v = eval_value_arg(raw, env, depth + 1)?;
             let hex = v.as_str_lossy();
             let clean = hex.strip_prefix('#').unwrap_or(&hex).to_string();
             Ok(EvalResult::Val(Value::Color(clean)))
@@ -652,32 +828,32 @@ fn eval_builtin(
             let raw = args
                 .first()
                 .ok_or_else(|| err("'(= ...)' requires a date argument"))?;
-            let v = eval_value(raw, env, depth + 1)?;
+            let v = eval_value_arg(raw, env, depth + 1)?;
             Ok(EvalResult::Val(Value::Date(v.as_str_lossy())))
         }
         "metadata" => {
-            let (attrs, _) = split_attrs_and_rest(args, env, depth)?;
+            let (attrs, _) = split_attrs_and_rest_args(args, env, depth)?;
             Ok(EvalResult::Metadata(attrs))
         }
         "section" => {
-            let (attrs, rest) = split_attrs_and_rest(args, env, depth)?;
+            let (attrs, rest) = split_attrs_and_rest_args(args, env, depth)?;
             let id = attrs.get("id").map(Value::as_str_lossy);
-            let children = eval_expr_refs(&rest, env, depth)?;
+            let children = eval_children_args(&rest, env, depth)?;
             Ok(EvalResult::Nodes(vec![Node::Section { id, children }]))
         }
         "heading" => {
             let first = args
                 .first()
                 .ok_or_else(|| err("heading requires a level argument"))?;
-            let level = eval_value(first, env, depth + 1)?
+            let level = eval_value_arg(first, env, depth + 1)?
                 .as_u8_level()
                 .unwrap_or(1)
                 .clamp(1, 6);
-            let children = eval_children(&args[1..], env, depth)?;
+            let children = eval_children_args(&args[1..], env, depth)?;
             Ok(EvalResult::Nodes(vec![Node::Heading { level, children }]))
         }
         "text" => {
-            let children = eval_children(args, env, depth)?;
+            let children = eval_children_args(args, env, depth)?;
             if children.len() == 1 && matches!(children[0], Node::Text(_)) {
                 Ok(EvalResult::Nodes(children))
             } else {
@@ -685,33 +861,33 @@ fn eval_builtin(
             }
         }
         "quote" => {
-            let children = eval_children(args, env, depth)?;
+            let children = eval_children_args(args, env, depth)?;
             Ok(EvalResult::Nodes(vec![Node::Quote(children)]))
         }
         "line" => Ok(EvalResult::Nodes(vec![Node::Line])),
         "italic" => {
-            let children = eval_children(args, env, depth)?;
+            let children = eval_children_args(args, env, depth)?;
             Ok(EvalResult::Nodes(vec![Node::Italic(children)]))
         }
         "bold" => {
-            let children = eval_children(args, env, depth)?;
+            let children = eval_children_args(args, env, depth)?;
             Ok(EvalResult::Nodes(vec![Node::Bold(children)]))
         }
         "strikethrough" => {
-            let children = eval_children(args, env, depth)?;
+            let children = eval_children_args(args, env, depth)?;
             Ok(EvalResult::Nodes(vec![Node::Strikethrough(children)]))
         }
         "literal" => {
-            let children = eval_children(args, env, depth)?;
+            let children = eval_children_args(args, env, depth)?;
             Ok(EvalResult::Nodes(vec![Node::Literal(children)]))
         }
         "literal-block" => {
-            let (attrs, rest) = split_attrs_and_rest(args, env, depth)?;
+            let (attrs, rest) = split_attrs_and_rest_args(args, env, depth)?;
             let lang = attrs
                 .get("lang")
                 .or_else(|| attrs.get("alt"))
                 .map(Value::as_str_lossy);
-            let nodes = eval_expr_refs(&rest, env, depth)?;
+            let nodes = eval_children_args(&rest, env, depth)?;
             let mut content = String::new();
             for n in nodes {
                 collect_plain_text(&n, &mut content);
@@ -725,7 +901,7 @@ fn eval_builtin(
             let first = args
                 .first()
                 .ok_or_else(|| err("foreground requires a (# hex) argument"))?;
-            let val = eval_value(first, env, depth + 1)?;
+            let val = eval_value_arg(first, env, depth + 1)?;
             let hex = match val {
                 Value::Color(c) => c,
                 other => other
@@ -733,14 +909,14 @@ fn eval_builtin(
                     .trim_start_matches('#')
                     .to_string(),
             };
-            let children = eval_children(&args[1..], env, depth)?;
+            let children = eval_children_args(&args[1..], env, depth)?;
             Ok(EvalResult::Nodes(vec![Node::Foreground { hex, children }]))
         }
         "background" => {
             let first = args
                 .first()
                 .ok_or_else(|| err("background requires a (# hex) argument"))?;
-            let val = eval_value(first, env, depth + 1)?;
+            let val = eval_value_arg(first, env, depth + 1)?;
             let hex = match val {
                 Value::Color(c) => c,
                 other => other
@@ -748,77 +924,109 @@ fn eval_builtin(
                     .trim_start_matches('#')
                     .to_string(),
             };
-            let children = eval_children(&args[1..], env, depth)?;
+            let children = eval_children_args(&args[1..], env, depth)?;
             Ok(EvalResult::Nodes(vec![Node::Background { hex, children }]))
         }
         "font" => {
             let first = args
                 .first()
                 .ok_or_else(|| err("font requires a family argument"))?;
-            let family = eval_value(first, env, depth + 1)?.as_str_lossy();
-            let children = eval_children(&args[1..], env, depth)?;
+            let family = eval_value_arg(first, env, depth + 1)?.as_str_lossy();
+            let children = eval_children_args(&args[1..], env, depth)?;
             Ok(EvalResult::Nodes(vec![Node::Font { family, children }]))
         }
         "font-size" => {
             let first = args
                 .first()
                 .ok_or_else(|| err("font-size requires a size argument"))?;
-            let size = eval_value(first, env, depth + 1)?.as_str_lossy();
-            let children = eval_children(&args[1..], env, depth)?;
+            let size = eval_value_arg(first, env, depth + 1)?.as_str_lossy();
+            let children = eval_children_args(&args[1..], env, depth)?;
             Ok(EvalResult::Nodes(vec![Node::FontSize { size, children }]))
         }
         "ul" => {
-            let items = eval_list_items(args, env, depth)?;
+            let items = eval_list_items_args(args, env, depth)?;
             Ok(EvalResult::Nodes(vec![Node::UnorderedList(items)]))
         }
         "ol" => {
-            let items = eval_list_items(args, env, depth)?;
+            let items = eval_list_items_args(args, env, depth)?;
             Ok(EvalResult::Nodes(vec![Node::OrderedList(items)]))
         }
         "table" => {
             let mut rows = Vec::new();
             let mut local_env = env.clone();
             for arg in args {
-                match arg {
+                let row_expr = match arg {
+                    CallArg::Local(e) => (*e).clone(),
+                    CallArg::Spliced(t) => t.expr.clone(),
+                };
+                match &row_expr {
                     Expr::List(r_items) if matches!(head_name(r_items), Some("row")) => {
-                        let (attrs, rest) =
-                            split_attrs_and_rest(&r_items[1..], &mut local_env, depth + 1)?;
+                        let row_env = match arg {
+                            CallArg::Local(_) => local_env.clone(),
+                            CallArg::Spliced(t) => t.env.clone(),
+                        };
+                        let mut row_exec_env = row_env.clone();
+                        let row_expanded = expand_call_args(&r_items[1..], &row_env);
+                        let (attrs, rest) = split_attrs_and_rest_args(
+                            &row_expanded,
+                            &mut row_exec_env,
+                            depth + 1,
+                        )?;
                         let header = attrs
                             .get("header")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
                         let mut cells = Vec::new();
-                        for cell_expr in rest {
-                            match cell_expr {
-                                Expr::List(c_items)
-                                    if matches!(head_name(c_items), Some("cell")) =>
-                                {
-                                    cells.push(eval_children(
-                                        &c_items[1..],
-                                        &local_env,
-                                        depth + 1,
-                                    )?);
+                        for cell_arg in rest {
+                            let is_cell = match &cell_arg {
+                                CallArg::Local(Expr::List(c_items)) => {
+                                    matches!(head_name(c_items), Some("cell"))
                                 }
-                                other => {
-                                    cells.push(eval_children(
-                                        std::slice::from_ref(other),
-                                        &local_env,
-                                        depth + 1,
-                                    )?);
+                                CallArg::Spliced(t) => matches!(&t.expr, Expr::List(c_items) if matches!(head_name(c_items), Some("cell"))),
+                                _ => false,
+                            };
+                            if is_cell {
+                                match cell_arg {
+                                    CallArg::Local(Expr::List(c_items)) => {
+                                        cells.push(eval_children(
+                                            &c_items[1..],
+                                            &row_exec_env,
+                                            depth + 1,
+                                        )?);
+                                    }
+                                    CallArg::Spliced(t) => {
+                                        if let Expr::List(c_items) = &t.expr {
+                                            cells.push(eval_children(
+                                                &c_items[1..],
+                                                &t.env,
+                                                depth + 1,
+                                            )?);
+                                        }
+                                    }
+                                    _ => {}
                                 }
+                            } else {
+                                cells.push(eval_children_args(
+                                    std::slice::from_ref(&cell_arg),
+                                    &row_exec_env,
+                                    depth + 1,
+                                )?);
                             }
+                        }
+                        if matches!(arg, CallArg::Local(_)) {
+                            local_env = row_exec_env;
                         }
                         rows.push(TableRow { header, cells });
                     }
-                    other => {
-                        let _ = eval_expr(other, &mut local_env, depth + 1)?;
+                    _ => {
+                        let _ = eval_call_arg(arg, &mut local_env, depth + 1)?;
                     }
                 }
             }
             Ok(EvalResult::Nodes(vec![Node::Table(rows)]))
         }
         "ref" => {
-            let (attrs, rest) = split_attrs_and_rest(args, env, depth)?;
+            let (attrs, rest) = split_attrs_and_rest_args(args, env, depth)?;
             let has_seshao = attrs.contains_key("seshao");
             let has_uri = attrs.contains_key("uri");
             if has_seshao && has_uri {
@@ -856,7 +1064,7 @@ fn eval_builtin(
                 None
             };
             let inline = attrs.get("inline").and_then(Value::as_bool);
-            let mut children = eval_expr_refs(&rest, env, depth)?;
+            let mut children = eval_children_args(&rest, env, depth)?;
             if children.is_empty()
                 && let Some(lbl) = attrs.get("text")
             {
@@ -871,7 +1079,7 @@ fn eval_builtin(
             }]))
         }
         "image" => {
-            let (attrs, rest) = split_attrs_and_rest(args, env, depth)?;
+            let (attrs, rest) = split_attrs_and_rest_args(args, env, depth)?;
             let uri = attrs
                 .get("uri")
                 .map(Value::as_str_lossy)
@@ -883,7 +1091,7 @@ fn eval_builtin(
                 .map(Value::as_str_lossy)
                 .unwrap_or_default();
             if alt.is_empty() && !rest.is_empty() {
-                let nodes = eval_expr_refs(&rest, env, depth)?;
+                let nodes = eval_children_args(&rest, env, depth)?;
                 for n in nodes {
                     collect_plain_text(&n, &mut alt);
                 }
@@ -891,20 +1099,20 @@ fn eval_builtin(
             Ok(EvalResult::Nodes(vec![Node::Image { uri, alt, inline }]))
         }
         "note" => {
-            let children = eval_children(args, env, depth)?;
+            let children = eval_children_args(args, env, depth)?;
             Ok(EvalResult::Nodes(vec![Node::Note(children)]))
         }
         "custom-logic" => {
             let first = args
                 .first()
                 .ok_or_else(|| err("custom-logic requires an identifier"))?;
-            let id = eval_value(first, env, depth + 1)?.as_str_lossy();
-            let (attrs, _) = split_attrs_and_rest(&args[1..], env, depth)?;
+            let id = eval_value_arg(first, env, depth + 1)?.as_str_lossy();
+            let (attrs, _) = split_attrs_and_rest_args(&args[1..], env, depth)?;
             Ok(EvalResult::Nodes(vec![Node::CustomLogic { id, attrs }]))
         }
         other => {
-            let (_attrs, rest) = split_attrs_and_rest(args, env, depth)?;
-            let children = eval_expr_refs(&rest, env, depth)?;
+            let (_attrs, rest) = split_attrs_and_rest_args(args, env, depth)?;
+            let children = eval_children_args(&rest, env, depth)?;
             Ok(EvalResult::Nodes(vec![Node::Unknown {
                 name: other.to_string(),
                 children,
@@ -913,24 +1121,15 @@ fn eval_builtin(
     }
 }
 
-fn eval_expr_refs(refs: &[&Expr], env: &Env, depth: usize) -> Result<Vec<Node>, EvalError> {
-    let mut local_env = env.clone();
-    let mut nodes = Vec::new();
-    for expr in refs {
-        match eval_expr(expr, &mut local_env, depth + 1)? {
-            EvalResult::Nodes(ns) => nodes.extend(ns),
-            EvalResult::Val(v) => nodes.push(Node::Text(v.as_str_lossy())),
-            EvalResult::Metadata(_) | EvalResult::Empty => {}
-        }
-    }
-    Ok(nodes)
-}
-
-fn eval_list_items(args: &[Expr], env: &Env, depth: usize) -> Result<Vec<Node>, EvalError> {
+fn eval_list_items_args(
+    args: &[CallArg<'_>],
+    env: &Env,
+    depth: usize,
+) -> Result<Vec<Node>, EvalError> {
     let mut local_env = env.clone();
     let mut items = Vec::new();
     for arg in args {
-        match eval_expr(arg, &mut local_env, depth + 1)? {
+        match eval_call_arg(arg, &mut local_env, depth + 1)? {
             EvalResult::Nodes(ns) if ns.len() == 1 => items.push(ns.into_iter().next().unwrap()),
             EvalResult::Nodes(ns) if !ns.is_empty() => items.push(Node::Group(ns)),
             EvalResult::Val(v) => items.push(Node::Text(v.as_str_lossy())),
@@ -1246,6 +1445,101 @@ mod tests {
                 name: "italics".into(),
                 children: vec![Node::Text("text".into())],
             }]
+        );
+    }
+
+    #[test]
+    fn rest_param_wraps_ref_preserving_all_options() {
+        let src = r#"
+(def :ref (:rest args) ()
+  (foreground (# 8ec07c) (ref :args)))
+(ref :-uri [https://example.com] :-inline :true [Example])
+(ref :-seshao [/index] :-with :dark [Dark])
+"#;
+        let doc = eval_document_str(src, Env::new()).unwrap();
+        assert_eq!(
+            doc.body,
+            vec![
+                Node::Foreground {
+                    hex: "8ec07c".into(),
+                    children: vec![Node::Ref {
+                        uri: "https://example.com".into(),
+                        is_seshao: false,
+                        with: None,
+                        inline: Some(true),
+                        children: vec![Node::Text("Example".into())],
+                    }],
+                },
+                Node::Foreground {
+                    hex: "8ec07c".into(),
+                    children: vec![Node::Ref {
+                        uri: "/index".into(),
+                        is_seshao: true,
+                        with: Some("dark".into()),
+                        inline: None,
+                        children: vec![Node::Text("Dark".into())],
+                    }],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rest_param_with_fixed_and_wildcard_and_hygienic_forwarding() {
+        let src = r#"
+(def :ext-link (url :rest args) ()
+  (ref :-uri :url :args))
+(def :outer (u :rest more) ()
+  (ext-link :u :more))
+(outer [https://example.com] :-inline :false [Hi])
+(def :drop-first (_ :rest tail) ()
+  (bold :tail))
+(drop-first [ignored] [A] [B])
+(drop-first [only-one])
+"#;
+        let doc = eval_document_str(src, Env::new()).unwrap();
+        assert_eq!(
+            doc.body,
+            vec![
+                Node::Ref {
+                    uri: "https://example.com".into(),
+                    is_seshao: false,
+                    with: None,
+                    inline: Some(false),
+                    children: vec![Node::Text("Hi".into())],
+                },
+                Node::Bold(vec![Node::Text("A".into()), Node::Text("B".into())]),
+                Node::Bold(vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn rest_param_validation_errors() {
+        assert!(eval_document_str("(def :bad (:rest) () (text [x]))", Env::new()).is_err());
+        assert!(eval_document_str("(def :bad (:rest a b) () (text [x]))", Env::new()).is_err());
+        let src = "(def :need1 (a :rest more) () (text :a :more))\n(need1)";
+        assert!(eval_document_str(src, Env::new()).is_err());
+    }
+
+    #[test]
+    fn rest_param_splices_in_grouped_body_and_direct_body() {
+        let src = r#"
+(def :seq (:rest body) () ((text [pre:]) :body))
+(seq [one] [two])
+(def :pass (:rest body) () :body)
+(pass [alpha] [beta])
+"#;
+        let doc = eval_document_str(src, Env::new()).unwrap();
+        assert_eq!(
+            doc.body,
+            vec![
+                Node::Text("pre:".into()),
+                Node::Text("one".into()),
+                Node::Text("two".into()),
+                Node::Text("alpha".into()),
+                Node::Text("beta".into()),
+            ]
         );
     }
 }

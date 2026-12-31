@@ -23,7 +23,7 @@ Evaluation is static macro expansion with no control flow. It produces a core AS
 (def :name (params...) (pre-eval...) (body))
 ```
 
-1. `params`: zero or more parameter names (`:` prefix optional). `:_` marks an intentionally ignored parameter and cannot be referenced.
+1. `params`: zero or more parameter names (`:` prefix optional). `:_` marks an intentionally ignored parameter and cannot be referenced. A trailing `:rest <name>` captures `0..N` remaining arguments as hygienic thunks that splice flat wherever `:<name>` is referenced (e.g., `(def :ref (:rest args) () (foreground (# 8ec07c) (ref :args)))`).
 2. `pre-eval`: a group of zero or more local definitions (`def`, `*`, or `clear-namespace`) evaluated in a child scope before `body`.
 3. `body`: a single form expression (or grouped expression).
 4. **Outer-scope-until-done (lexical macros):** `:name` is not visible inside its own definition. References to `:name` (and other macros) inside `body` resolve lexically from where `def` was defined, preventing self-recursion and mutual-recursion cycles while allowing nested shadowing/wrapping.
