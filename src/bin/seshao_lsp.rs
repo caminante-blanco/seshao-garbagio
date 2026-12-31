@@ -1188,7 +1188,11 @@ fn main() -> io::Result<()> {
                     "id": id,
                     "result": {
                         "capabilities": {
-                            "textDocumentSync": 1,
+                            "textDocumentSync": {
+                                "openClose": true,
+                                "change": 1,
+                                "save": true
+                            },
                             "hoverProvider": true,
                             "completionProvider": {
                                 "triggerCharacters": [":", "-", "("]
@@ -1246,6 +1250,36 @@ fn main() -> io::Result<()> {
                             "params": { "uri": uri, "diagnostics": diags }
                         }),
                     )?;
+                }
+            }
+            "textDocument/didSave" => {
+                if let Some(uri) = msg
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                    && uri.ends_with("/.seshao")
+                    && let Some(dot_dir) = uri_to_path(uri).and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                {
+                    let targets: Vec<(String, String)> = server
+                        .docs
+                        .iter()
+                        .filter(|(other_uri, _)| {
+                            *other_uri != uri
+                                && uri_to_path(other_uri)
+                                    .is_some_and(|p| p.starts_with(&dot_dir))
+                        })
+                        .map(|(u, t)| (u.clone(), t.clone()))
+                        .collect();
+                    for (other_uri, other_text) in targets {
+                        let diags = server.compute_diagnostics(&other_uri, &other_text);
+                        write_message(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "textDocument/publishDiagnostics",
+                                "params": { "uri": other_uri, "diagnostics": diags }
+                            }),
+                        )?;
+                    }
                 }
             }
             "textDocument/didClose" => {
