@@ -86,14 +86,37 @@
    '((symbol) @shadow))
   "Prose-first tree-sitter font-lock settings for `seshao-ts-mode'.")
 
+(defun seshao-ts-mode--ppss-offset (_node _parent bol)
+  "Return indentation offset from `syntax-ppss' when tree-sitter hits ERROR/no-node."
+  (let* ((ppss (save-excursion (syntax-ppss bol)))
+         (open (nth 1 ppss)))
+    (cond
+     ((null open) 0)
+     ((eq (char-after open) ?\[) 0)
+     ((save-excursion (goto-char bol) (looking-at-p ")")) 0)
+     (t seshao-indent-offset))))
+
+(defun seshao-ts-mode--ppss-indent-line-anchor (_node _parent bol)
+  "Anchor matching the innermost open `(' column indentation, or column 0."
+  (let* ((ppss (save-excursion (syntax-ppss bol)))
+         (open (nth 1 ppss)))
+    (cond
+     ((null open) (line-beginning-position))
+     ((eq (char-after open) ?\[) bol)
+     (t (save-excursion
+          (goto-char open)
+          (back-to-indentation)
+          (point))))))
+
 (defvar seshao-ts-mode--indent-rules
   `((seshao
+     (no-node seshao-ts-mode--ppss-indent-line-anchor seshao-ts-mode--ppss-offset)
+     ((parent-is "ERROR") seshao-ts-mode--ppss-indent-line-anchor seshao-ts-mode--ppss-offset)
      ((parent-is "source_file") column-0 0)
      ((node-is ")") parent-bol 0)
      ((parent-is "form") parent-bol seshao-indent-offset)
-     ((parent-is "group") parent-bol seshao-indent-offset)
-     (no-node parent-bol 0)))
-  "Tree-sitter indentation rules for `seshao-ts-mode'.")
+     ((parent-is "group") parent-bol seshao-indent-offset)))
+  "Tree-sitter indentation rules for `seshao-ts-mode' with `syntax-ppss' fallback.")
 
 ;;;###autoload
 (define-derived-mode seshao-ts-mode prog-mode "Seshao"
@@ -114,6 +137,8 @@
   (setq-local treesit-defun-type-regexp "form")
   (setq-local indent-tabs-mode nil)
   (setq-local tab-width seshao-indent-offset)
+  (electric-indent-local-mode 1)
+  (electric-pair-local-mode 1)
   (when (fboundp 'visual-wrap-prefix-mode)
     (visual-wrap-prefix-mode 1))
   (treesit-major-mode-setup))
