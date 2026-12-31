@@ -135,8 +135,8 @@ const BUILTINS: &[BuiltinDoc] = &[
     },
     BuiltinDoc {
         name: "def",
-        signature: "(def :name (params...) (pre-eval...) (body))",
-        doc: "Canonical 4-element lexical macro definition. Outer-scope-until-done; non-eager arguments.",
+        signature: "(def :name (params... [:rest args]) (pre-eval...) (body))",
+        doc: "Canonical 4-element lexical macro definition. Outer-scope-until-done; non-eager arguments. Trailing `:rest <name>` captures 0..N extra args as hygienic splicing thunks.",
     },
     BuiltinDoc {
         name: "*",
@@ -170,6 +170,7 @@ const CONSTANTS: &[(&str, &str)] = &[
     ("false", "Boolean false constant."),
     ("newline", "Newline constant equivalent to \"\\n\"."),
     ("_", "Wildcard / intentionally ignored parameter."),
+    ("rest", "Trailing parameter binder in def params capturing 0..N remaining args as hygienic splicing thunks (e.g. (def :ref (:rest args) () (ref :args)))."),
 ];
 
 const COMMON_KEYS: &[(&str, &str)] = &[
