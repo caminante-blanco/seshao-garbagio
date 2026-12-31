@@ -736,10 +736,17 @@ fn render_with_format(
     match effective {
         SeshaoFormat::Html => {
             let (inline_css, preload_href) = html_assets.unwrap_or((None, None));
+            let canonical_url = seshao_garbagio::site::canonical_url_for_request(cfg, self_selector);
             (
                 "text/html; charset=utf-8",
-                render::html::render_document_with_assets(doc, cfg, inline_css, preload_href)
-                    .into_bytes(),
+                render::html::render_document_with_assets(
+                    doc,
+                    cfg,
+                    inline_css,
+                    preload_href,
+                    canonical_url.as_deref(),
+                )
+                .into_bytes(),
             )
         }
         SeshaoFormat::Txt => {

@@ -356,7 +356,7 @@ pub fn render_body_fragment(doc: &Document, cfg: &Config) -> String {
 }
 
 pub fn render_document(doc: &Document, cfg: &Config) -> String {
-    render_document_with_assets(doc, cfg, None, None)
+    render_document_with_assets(doc, cfg, None, None, None)
 }
 
 pub fn render_document_with_css(
@@ -364,7 +364,7 @@ pub fn render_document_with_css(
     cfg: &Config,
     inline_css: Option<&str>,
 ) -> String {
-    render_document_with_assets(doc, cfg, inline_css, None)
+    render_document_with_assets(doc, cfg, inline_css, None, None)
 }
 
 pub fn render_document_with_assets(
@@ -372,6 +372,7 @@ pub fn render_document_with_assets(
     cfg: &Config,
     inline_css: Option<&str>,
     preload_font_href: Option<&str>,
+    canonical_url: Option<&str>,
 ) -> String {
     let title = doc
         .title()
@@ -385,6 +386,13 @@ pub fn render_document_with_assets(
             escape_attr(&v.as_str_lossy())
         ));
     }
+
+    let canonical_link = match canonical_url.map(str::trim).filter(|u| !u.is_empty()) {
+        Some(url) if url.starts_with("https://") || url.starts_with("http://") => {
+            format!("  <link rel=\"canonical\" href=\"{}\">\n", escape_attr(url))
+        }
+        _ => String::new(),
+    };
 
     let preload_link = match preload_font_href {
         Some(href)
@@ -439,7 +447,8 @@ pub fn render_document_with_assets(
     let body = render_body_fragment(doc, cfg);
 
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n{}  <link rel=\"alternate\" type=\"application/atom+xml\" title=\"Atom Feed\" href=\"/atom.xml\">\n  <link rel=\"alternate\" type=\"application/rss+xml\" title=\"RSS Feed\" href=\"/rss.xml\">\n  <link rel=\"alternate\" type=\"application/feed+json\" title=\"JSON Feed\" href=\"/feed.json\">\n  <title>{}</title>\n{}  <style>\n{}body{{max-width:72ch;margin:2rem auto;padding:0 1rem;font-family:system-ui,sans-serif;line-height:1.55}}\n{}a{{color:inherit}}hr{{color:inherit;border:none;border-top:1px solid currentColor}}pre{{border:1px solid currentColor;padding:0.75rem;overflow-x:auto}}blockquote{{border-left:3px solid currentColor;margin-left:0;padding-left:1rem}}table{{border-collapse:collapse;margin:1rem 0}}th,td{{border:1px solid currentColor;padding:0.35rem 0.6rem}}\n  </style>\n</head>\n<body>\n<main>\n{}\n</main>\n</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n{}{}  <link rel=\"alternate\" type=\"application/atom+xml\" title=\"Atom Feed\" href=\"/atom.xml\">\n  <link rel=\"alternate\" type=\"application/rss+xml\" title=\"RSS Feed\" href=\"/rss.xml\">\n  <link rel=\"alternate\" type=\"application/feed+json\" title=\"JSON Feed\" href=\"/feed.json\">\n  <title>{}</title>\n{}  <style>\n{}body{{max-width:72ch;margin:2rem auto;padding:0 1rem;font-family:system-ui,sans-serif;line-height:1.55}}\n{}a{{color:inherit}}hr{{color:inherit;border:none;border-top:1px solid currentColor}}pre{{border:1px solid currentColor;padding:0.75rem;overflow-x:auto}}blockquote{{border-left:3px solid currentColor;margin-left:0;padding-left:1rem}}table{{border-collapse:collapse;margin:1rem 0}}th,td{{border:1px solid currentColor;padding:0.35rem 0.6rem}}\n  </style>\n</head>\n<body>\n<main>\n{}\n</main>\n</body>\n</html>\n",
+        canonical_link,
         preload_link,
         escape_html(&title),
         meta_tags,
@@ -572,7 +581,8 @@ mod tests {
         assert!(!html.contains(r#"<link rel="stylesheet" href="/fonts/fonts.css">"#));
 
         let css = "@font-face {\n  font-family: \"Monaspace Xenon\";\n}";
-        let inlined = render_document_with_assets(&doc, &cfg, Some(css), Some("/fonts/monaspace-xenon-ascii.woff2"));
+        let inlined = render_document_with_assets(&doc, &cfg, Some(css), Some("/fonts/monaspace-xenon-ascii.woff2"), Some("https://walkercwhite.com/"));
+        assert!(inlined.contains(r#"<link rel="canonical" href="https://walkercwhite.com/">"#));
         assert!(inlined.contains("@font-face {\nfont-family: \"Monaspace Xenon\";\n}\n"));
         assert!(inlined.contains(r#"<link rel="preload" as="font" type="font/woff2" href="/fonts/monaspace-xenon-ascii.woff2" crossorigin>"#));
         assert!(!inlined.contains(r#"<link rel="stylesheet" href="/fonts/fonts.css">"#));

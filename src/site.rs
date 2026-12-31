@@ -558,12 +558,14 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
 
     // Pre-render HTML (+ gzip + ETag), Gemini, Spartan, and Finger bodies for every document
     // and `:-with` wrapper inside the immutable `Site` snapshot so requests serve straight from RAM.
-    for cached in docs.values_mut() {
+    for (route_key, cached) in docs.iter_mut() {
+        let canonical_url = canonical_url_for_key(cfg, route_key);
         let html = render::html::render_document_with_assets(
             &cached.default,
             cfg,
             inline_fonts_css.as_deref(),
             preload_font_href.as_deref(),
+            canonical_url.as_deref(),
         );
         cached.default_html = Some(PreparedBody::from_vec(
             "text/html; charset=utf-8",
@@ -594,6 +596,7 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
                 cfg,
                 inline_fonts_css.as_deref(),
                 preload_font_href.as_deref(),
+                canonical_url.as_deref(),
             );
             w_html.insert(
                 wname.clone(),
@@ -965,6 +968,58 @@ impl Site {
         };
         self.static_files.get(&key)
     }
+}
+
+/// Build the unwrapped canonical URL for a normalized `.seshao` route key
+/// (e.g., `"/index"` -> `"https://host/"`, `"/sub/index"` -> `"https://host/sub/"`).
+pub fn canonical_url_for_key(cfg: &Config, key: &str) -> Option<String> {
+    let host = cfg
+        .public_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())?;
+    let scheme = if cfg.https_socket.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    if key == "/index" {
+        Some(format!("{scheme}://{host}/"))
+    } else if let Some(prefix) = key.strip_suffix("/index") {
+        Some(format!("{scheme}://{host}{prefix}/"))
+    } else if key.starts_with('/') {
+        Some(format!("{scheme}://{host}{key}"))
+    } else {
+        Some(format!("{scheme}://{host}/{key}"))
+    }
+}
+
+/// Build the unwrapped canonical URL for an incoming HTTP request path.
+pub fn canonical_url_for_request(cfg: &Config, req_path: &str) -> Option<String> {
+    let path = req_path.split('?').next().unwrap_or(req_path);
+    let prefix = cfg.seshao_prefix.trim_end_matches('/');
+    let stripped = if !prefix.is_empty() && path.starts_with(prefix) {
+        let rest = &path[prefix.len()..];
+        if rest.is_empty() || rest.starts_with('/') {
+            rest
+        } else {
+            path
+        }
+    } else {
+        path
+    };
+    let stem = stripped
+        .strip_suffix(".seshao")
+        .unwrap_or(stripped)
+        .trim_end_matches('/');
+    let key = if stem.is_empty() {
+        "/index".to_string()
+    } else if stem.starts_with('/') {
+        stem.to_string()
+    } else {
+        format!("/{stem}")
+    };
+    canonical_url_for_key(cfg, &key)
 }
 
 #[cfg(test)]
