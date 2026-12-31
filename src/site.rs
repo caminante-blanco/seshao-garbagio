@@ -3,14 +3,73 @@ use crate::config::Config;
 use crate::eval::{eval_document_with, load_upstream_env};
 use crate::parser::parse_document;
 use crate::render::{self, mime_type_for};
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 /// Files up to 2 MiB are cached in RAM; larger files store a pre-validated path for streaming.
 pub const MAX_IN_MEMORY_STATIC_BYTES: usize = 2 * 1024 * 1024;
+pub const MIN_GZIP_BYTES: usize = 256;
+
+pub fn is_compressible_mime(content_type: &str) -> bool {
+    content_type.starts_with("text/")
+        || content_type.starts_with("application/json")
+        || content_type.starts_with("application/xml")
+        || content_type.starts_with("application/atom+xml")
+        || content_type.starts_with("application/rss+xml")
+        || content_type.starts_with("application/feed+json")
+        || content_type.starts_with("image/svg+xml")
+}
+
+pub fn fnv1a_64_etag(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("W/\"{hash:016x}-{:x}\"", bytes.len())
+}
+
+pub fn gzip_compress(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::with_capacity(bytes.len() / 2), Compression::fast());
+    enc.write_all(bytes).ok()?;
+    let out = enc.finish().ok()?;
+    if out.len() < bytes.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Pre-computed HTTP representation (identity bytes, optional gzip bytes, and weak ETag).
+/// Lives inside an immutable `Site` snapshot so any filesystem change atomically replaces it.
+#[derive(Debug, Clone)]
+pub struct PreparedBody {
+    pub bytes: Arc<[u8]>,
+    pub gzip: Option<Arc<[u8]>>,
+    pub etag: String,
+}
+
+impl PreparedBody {
+    pub fn from_vec(mime: &str, bytes: Vec<u8>) -> Self {
+        let etag = fnv1a_64_etag(&bytes);
+        let gzip = if is_compressible_mime(mime) && bytes.len() >= MIN_GZIP_BYTES {
+            gzip_compress(&bytes).map(|v| Arc::from(v.into_boxed_slice()))
+        } else {
+            None
+        };
+        Self {
+            bytes: Arc::from(bytes.into_boxed_slice()),
+            gzip,
+            etag,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CachedDoc {
@@ -18,6 +77,19 @@ pub struct CachedDoc {
     pub default: Arc<Document>,
     /// Pre-evaluated `:-with` wrapper variants (only valid 1-arg `def`s in scope).
     pub wrappers: HashMap<String, Arc<Document>>,
+    /// Pre-rendered HTML (+ gzip + ETag) for the default document.
+    pub default_html: Option<PreparedBody>,
+    /// Pre-rendered HTML (+ gzip + ETag) for each `:-with` wrapper variant.
+    pub wrapper_html: HashMap<String, PreparedBody>,
+    /// Pre-rendered Gemini body for default and each `:-with` wrapper.
+    pub default_gemini: Option<Arc<[u8]>>,
+    pub wrapper_gemini: HashMap<String, Arc<[u8]>>,
+    /// Pre-rendered Spartan body for default and each `:-with` wrapper.
+    pub default_spartan: Option<Arc<[u8]>>,
+    pub wrapper_spartan: HashMap<String, Arc<[u8]>>,
+    /// Pre-rendered Finger body for default and each `:-with` wrapper.
+    pub default_finger: Option<Arc<[u8]>>,
+    pub wrapper_finger: HashMap<String, Arc<[u8]>>,
     /// Relative path inside `content_root` (used for Finger level listing labels).
     pub file_name: String,
 }
@@ -29,6 +101,34 @@ impl CachedDoc {
             Some(name) => self.wrappers.get(name).cloned(),
         }
     }
+
+    pub fn get_html(&self, with: Option<&str>) -> Option<PreparedBody> {
+        match with {
+            None => self.default_html.clone(),
+            Some(name) => self.wrapper_html.get(name).cloned(),
+        }
+    }
+
+    pub fn get_gemini(&self, with: Option<&str>) -> Option<Arc<[u8]>> {
+        match with {
+            None => self.default_gemini.clone(),
+            Some(name) => self.wrapper_gemini.get(name).cloned(),
+        }
+    }
+
+    pub fn get_spartan(&self, with: Option<&str>) -> Option<Arc<[u8]>> {
+        match with {
+            None => self.default_spartan.clone(),
+            Some(name) => self.wrapper_spartan.get(name).cloned(),
+        }
+    }
+
+    pub fn get_finger(&self, with: Option<&str>) -> Option<Arc<[u8]>> {
+        match with {
+            None => self.default_finger.clone(),
+            Some(name) => self.wrapper_finger.get(name).cloned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +136,8 @@ pub enum StaticEntry {
     InMemory {
         mime: &'static str,
         bytes: Arc<[u8]>,
+        gzip: Option<Arc<[u8]>>,
+        etag: String,
     },
     /// Pre-validated canonical path strictly inside `content_root` (never built from request input).
     OnDisk {
@@ -59,6 +161,8 @@ pub struct Site {
     pub static_files: HashMap<String, StaticEntry>,
     /// Pre-computed directory listings (dotfiles hidden from listings).
     pub dirs: HashMap<String, Vec<(String, String, bool)>>,
+    /// Pre-rendered HTML (+ gzip + ETag) directory listing pages keyed by normalized dir key.
+    pub dir_html: HashMap<String, PreparedBody>,
     /// Pre-rendered reverse-chronological Finger level pages (keyed by `""` / `"/sub"`).
     pub finger_levels: HashMap<String, String>,
     /// Optional sanitized `/fonts/fonts.css` contents for inlining into HTML `<style>`.
@@ -204,11 +308,14 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         if static_files.contains_key(&path) {
             eprintln!("WARN: generated feed '{path}' shadows an existing static file on disk");
         }
+        let prepared = PreparedBody::from_vec(mime, body.into_bytes());
         static_files.insert(
             path,
             StaticEntry::InMemory {
                 mime,
-                bytes: Arc::from(body.into_bytes().into_boxed_slice()),
+                bytes: prepared.bytes,
+                gzip: prepared.gzip,
+                etag: prepared.etag,
             },
         );
     };
@@ -333,6 +440,96 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         .as_deref()
         .and_then(extract_first_woff2_href);
 
+    // Pre-render HTML (+ gzip + ETag), Gemini, Spartan, and Finger bodies for every document
+    // and `:-with` wrapper inside the immutable `Site` snapshot so requests serve straight from RAM.
+    for cached in docs.values_mut() {
+        let html = render::html::render_document_with_assets(
+            &cached.default,
+            cfg,
+            inline_fonts_css.as_deref(),
+            preload_font_href.as_deref(),
+        );
+        cached.default_html = Some(PreparedBody::from_vec(
+            "text/html; charset=utf-8",
+            html.into_bytes(),
+        ));
+        cached.default_gemini = Some(Arc::from(
+            render::gemini::render_document(&cached.default, cfg, "gemini")
+                .into_bytes()
+                .into_boxed_slice(),
+        ));
+        cached.default_spartan = Some(Arc::from(
+            render::gemini::render_document(&cached.default, cfg, "spartan")
+                .into_bytes()
+                .into_boxed_slice(),
+        ));
+        cached.default_finger = Some(Arc::from(
+            render::finger::render_document(&cached.default, cfg, "finger", finger_base_url)
+                .into_bytes()
+                .into_boxed_slice(),
+        ));
+        let mut w_html = HashMap::with_capacity(cached.wrappers.len());
+        let mut w_gemini = HashMap::with_capacity(cached.wrappers.len());
+        let mut w_spartan = HashMap::with_capacity(cached.wrappers.len());
+        let mut w_finger = HashMap::with_capacity(cached.wrappers.len());
+        for (wname, wdoc) in &cached.wrappers {
+            let rendered = render::html::render_document_with_assets(
+                wdoc,
+                cfg,
+                inline_fonts_css.as_deref(),
+                preload_font_href.as_deref(),
+            );
+            w_html.insert(
+                wname.clone(),
+                PreparedBody::from_vec("text/html; charset=utf-8", rendered.into_bytes()),
+            );
+            w_gemini.insert(
+                wname.clone(),
+                Arc::from(
+                    render::gemini::render_document(wdoc, cfg, "gemini")
+                        .into_bytes()
+                        .into_boxed_slice(),
+                ),
+            );
+            w_spartan.insert(
+                wname.clone(),
+                Arc::from(
+                    render::gemini::render_document(wdoc, cfg, "spartan")
+                        .into_bytes()
+                        .into_boxed_slice(),
+                ),
+            );
+            w_finger.insert(
+                wname.clone(),
+                Arc::from(
+                    render::finger::render_document(wdoc, cfg, "finger", finger_base_url)
+                        .into_bytes()
+                        .into_boxed_slice(),
+                ),
+            );
+        }
+        cached.wrapper_html = w_html;
+        cached.wrapper_gemini = w_gemini;
+        cached.wrapper_spartan = w_spartan;
+        cached.wrapper_finger = w_finger;
+    }
+
+    // Pre-render HTML directory listing pages (+ gzip + ETag).
+    let mut dir_html: HashMap<String, PreparedBody> = HashMap::with_capacity(dirs.len());
+    for (dir_key, entries) in &dirs {
+        let label = if dir_key.is_empty() {
+            "/".to_string()
+        } else {
+            format!("{dir_key}/")
+        };
+        let title = format!("Index of {label}");
+        let html = render::html::render_directory(cfg, &title, entries);
+        dir_html.insert(
+            dir_key.clone(),
+            PreparedBody::from_vec("text/html; charset=utf-8", html.into_bytes()),
+        );
+    }
+
     // Determine which directories have `.seshao` posts directly or in descendants so
     // asset-only directories (like `fonts/`) are omitted from Finger `Nested levels:`.
     let mut dirs_with_posts: HashSet<String> = HashSet::new();
@@ -418,6 +615,7 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         docs,
         static_files,
         dirs,
+        dir_html,
         finger_levels,
         inline_fonts_css,
         preload_font_href,
@@ -530,9 +728,12 @@ fn walk_dir(
             let static_entry = if meta.len() <= MAX_IN_MEMORY_STATIC_BYTES as u64 {
                 let bytes = fs::read(&canon)
                     .map_err(|e| format!("failed to read {}: {e}", canon.display()))?;
+                let prepared = PreparedBody::from_vec(mime, bytes);
                 StaticEntry::InMemory {
                     mime,
-                    bytes: Arc::from(bytes.into_boxed_slice()),
+                    bytes: prepared.bytes,
+                    gzip: prepared.gzip,
+                    etag: prepared.etag,
                 }
             } else {
                 StaticEntry::OnDisk {
@@ -583,6 +784,14 @@ fn walk_dir(
                     CachedDoc {
                         default: default_arc,
                         wrappers,
+                        default_html: None,
+                        wrapper_html: HashMap::new(),
+                        default_gemini: None,
+                        wrapper_gemini: HashMap::new(),
+                        default_spartan: None,
+                        wrapper_spartan: HashMap::new(),
+                        default_finger: None,
+                        wrapper_finger: HashMap::new(),
                         file_name: name,
                     },
                 );
@@ -691,11 +900,18 @@ mod tests {
         // `.seshao` stays hidden from visible directory listings.
         let root_listing = site.dirs.get("").unwrap();
         assert!(!root_listing.iter().any(|(n, _, _)| n == ".seshao" || n == ".env"));
-        // Default doc and `:dark` wrapper are pre-evaluated.
+        // Default doc and `:dark` wrapper are pre-evaluated AND pre-rendered to HTML+gzip+ETag.
         let doc = site.get_doc_by_stem("/").unwrap();
         assert_eq!(doc.default.page_background.as_deref(), Some("fbf1c7"));
         assert_eq!(doc.get(Some("dark")).unwrap().page_background.as_deref(), Some("282828"));
         assert!(doc.get(Some("nonexistent")).is_none());
+        let html_def = doc.get_html(None).unwrap();
+        assert!(std::str::from_utf8(&html_def.bytes).unwrap().contains("fbf1c7"));
+        assert!(html_def.gzip.is_some());
+        assert!(html_def.etag.starts_with("W/\""));
+        let html_dark = doc.get_html(Some("dark")).unwrap();
+        assert!(std::str::from_utf8(&html_dark.bytes).unwrap().contains("282828"));
+        assert_ne!(html_def.etag, html_dark.etag);
         // Finger level view is pre-rendered.
         assert!(site.finger_levels.get("").unwrap().contains("Hello"));
 
@@ -811,7 +1027,7 @@ mod tests {
         };
 
         let site = build_site(&cfg, "finger://walkercwhite.com").unwrap();
-        let Some(StaticEntry::InMemory { mime, bytes }) = site.get_static("/atom.xml") else {
+        let Some(StaticEntry::InMemory { mime, bytes, .. }) = site.get_static("/atom.xml") else {
             panic!("missing /atom.xml");
         };
         assert_eq!(*mime, "application/atom+xml; charset=utf-8");
@@ -822,7 +1038,7 @@ mod tests {
         assert!(atom.contains("https://walkercwhite.com/second"));
         assert!(!atom.contains("<title>Home</title>"));
 
-        let Some(StaticEntry::InMemory { mime: rmime, bytes: rbytes }) = site.get_static("/rss.xml") else {
+        let Some(StaticEntry::InMemory { mime: rmime, bytes: rbytes, .. }) = site.get_static("/rss.xml") else {
             panic!("missing /rss.xml");
         };
         assert_eq!(*rmime, "application/rss+xml; charset=utf-8");
@@ -839,7 +1055,7 @@ mod tests {
         assert!(site.get_static("/notes/2026/atom.xml").is_some());
 
         // Gemfeed exists at root and per directory.
-        let Some(StaticEntry::InMemory { mime: gmime, bytes: gbytes }) = site.get_static("/feed.gmi") else {
+        let Some(StaticEntry::InMemory { mime: gmime, bytes: gbytes, .. }) = site.get_static("/feed.gmi") else {
             panic!("missing /feed.gmi");
         };
         assert_eq!(*gmime, "text/gemini; charset=utf-8");
@@ -849,7 +1065,7 @@ mod tests {
         assert!(site.get_static("/notes/2026/feed.gmi").is_some());
 
         // JSON Feed 1.1 exists at root and per directory.
-        let Some(StaticEntry::InMemory { mime: jmime, bytes: jbytes }) = site.get_static("/feed.json") else {
+        let Some(StaticEntry::InMemory { mime: jmime, bytes: jbytes, .. }) = site.get_static("/feed.json") else {
             panic!("missing /feed.json");
         };
         assert_eq!(*jmime, "application/feed+json; charset=utf-8");

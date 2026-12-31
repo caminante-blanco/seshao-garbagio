@@ -1,7 +1,5 @@
 mod ssh;
 
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -10,10 +8,12 @@ use seshao_garbagio::bake::bake_document;
 use seshao_garbagio::config::Config;
 use seshao_garbagio::eval::{eval_document_str, load_upstream_env};
 use seshao_garbagio::render::{self, extract_query_param, extract_with_param, percent_decode};
-use seshao_garbagio::site::{Site, StaticEntry, build_site, compute_fingerprint};
+use seshao_garbagio::site::{
+    MIN_GZIP_BYTES, PreparedBody, Site, StaticEntry, build_site, compute_fingerprint,
+    fnv1a_64_etag, gzip_compress, is_compressible_mime,
+};
 use seshao_garbagio::telnet::{TelnetEvent, TelnetParser};
 use std::fs;
-use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -496,6 +496,10 @@ enum SeshaoFormat {
 enum ResolvedTarget {
     Doc {
         doc: Arc<Document>,
+        pre_html: Option<PreparedBody>,
+        pre_gemini: Option<Arc<[u8]>>,
+        pre_spartan: Option<Arc<[u8]>>,
+        pre_finger: Option<Arc<[u8]>>,
         format: SeshaoFormat,
     },
     UnknownWrapper,
@@ -562,7 +566,14 @@ fn resolve_target(
             return ResolvedTarget::NotFound;
         };
         return match cached.get(with_wrapper) {
-            Some(doc) => ResolvedTarget::Doc { doc, format },
+            Some(doc) => ResolvedTarget::Doc {
+                doc,
+                pre_html: cached.get_html(with_wrapper),
+                pre_gemini: cached.get_gemini(with_wrapper),
+                pre_spartan: cached.get_spartan(with_wrapper),
+                pre_finger: cached.get_finger(with_wrapper),
+                format,
+            },
             None => ResolvedTarget::UnknownWrapper,
         };
     }
@@ -582,6 +593,10 @@ fn resolve_target(
             return match cached.get(with_wrapper) {
                 Some(doc) => ResolvedTarget::Doc {
                     doc,
+                    pre_html: cached.get_html(with_wrapper),
+                    pre_gemini: cached.get_gemini(with_wrapper),
+                    pre_spartan: cached.get_spartan(with_wrapper),
+                    pre_finger: cached.get_finger(with_wrapper),
                     format: SeshaoFormat::Native,
                 },
                 None => ResolvedTarget::UnknownWrapper,
@@ -763,8 +778,6 @@ pub(crate) fn sanitize_log(s: &str, max_len: usize) -> String {
     out
 }
 
-const MIN_GZIP_BYTES: usize = 256;
-
 fn cache_control_for(content_type: &str) -> &'static str {
     if content_type.starts_with("font/") {
         "Cache-Control: public, max-age=31536000, immutable\r\n"
@@ -781,16 +794,6 @@ fn cache_control_for(content_type: &str) -> &'static str {
     } else {
         ""
     }
-}
-
-fn is_compressible_mime(content_type: &str) -> bool {
-    content_type.starts_with("text/")
-        || content_type.starts_with("application/json")
-        || content_type.starts_with("application/xml")
-        || content_type.starts_with("application/atom+xml")
-        || content_type.starts_with("application/rss+xml")
-        || content_type.starts_with("application/feed+json")
-        || content_type.starts_with("image/svg+xml")
 }
 
 fn accepts_gzip(header_val: &str) -> bool {
@@ -819,15 +822,6 @@ fn accepts_gzip(header_val: &str) -> bool {
     false
 }
 
-fn fnv1a_64_etag(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("W/\"{hash:016x}-{:x}\"", bytes.len())
-}
-
 fn if_none_match_matches(header_val: &str, etag: &str) -> bool {
     let bare_etag = etag.strip_prefix("W/").unwrap_or(etag);
     for tok in header_val.split(',') {
@@ -841,17 +835,6 @@ fn if_none_match_matches(header_val: &str, etag: &str) -> bool {
         }
     }
     false
-}
-
-fn gzip_compress(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut enc = GzEncoder::new(Vec::with_capacity(bytes.len() / 2), Compression::fast());
-    enc.write_all(bytes).ok()?;
-    let out = enc.finish().ok()?;
-    if out.len() < bytes.len() {
-        Some(out)
-    } else {
-        None
-    }
 }
 
 fn connection_hdr(keep_alive: bool) -> String {
@@ -1136,33 +1119,55 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         let site = current_site(&site_handle);
 
         match resolve_target(&cfg, &site, req_path, with_wrapper.as_deref()) {
-            ResolvedTarget::Doc { doc, format } => {
-                let (ct, body) = render_with_format(
-                    &cfg,
-                    &doc,
-                    format,
-                    scheme,
-                    host,
-                    port,
-                    req_path,
-                    base_url,
-                    Some((
-                        site.inline_fonts_css.as_deref(),
-                        site.preload_font_href.as_deref(),
-                    )),
-                );
-                write_http_ex(
-                    &mut writer,
-                    200,
-                    "OK",
-                    ct,
-                    &body,
-                    is_head,
-                    keep_alive,
-                    req_if_none_match.as_deref(),
-                    req_accepts_gzip,
-                )
-                .await?;
+            ResolvedTarget::Doc {
+                doc,
+                pre_html,
+                format,
+                ..
+            } => {
+                if matches!(format, SeshaoFormat::Native | SeshaoFormat::Html)
+                    && let Some(prepared) = pre_html
+                {
+                    write_http_prepared(
+                        &mut writer,
+                        "text/html; charset=utf-8",
+                        &prepared.bytes,
+                        prepared.gzip.as_deref(),
+                        &prepared.etag,
+                        is_head,
+                        keep_alive,
+                        req_if_none_match.as_deref(),
+                        req_accepts_gzip,
+                    )
+                    .await?;
+                } else {
+                    let (ct, body) = render_with_format(
+                        &cfg,
+                        &doc,
+                        format,
+                        scheme,
+                        host,
+                        port,
+                        req_path,
+                        base_url,
+                        Some((
+                            site.inline_fonts_css.as_deref(),
+                            site.preload_font_href.as_deref(),
+                        )),
+                    );
+                    write_http_ex(
+                        &mut writer,
+                        200,
+                        "OK",
+                        ct,
+                        &body,
+                        is_head,
+                        keep_alive,
+                        req_if_none_match.as_deref(),
+                        req_accepts_gzip,
+                    )
+                    .await?;
+                }
             }
             ResolvedTarget::UnknownWrapper => {
                 let body = render::html::render_error(404, "Not Found");
@@ -1178,28 +1183,49 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 .await?;
             }
             ResolvedTarget::Dir { key, entries } => {
-                let title = format!("Index of {key}");
-                let html = render::html::render_directory(&cfg, &title, &entries);
-                write_http_ex(
-                    &mut writer,
-                    200,
-                    "OK",
-                    "text/html; charset=utf-8",
-                    html.as_bytes(),
-                    is_head,
-                    keep_alive,
-                    req_if_none_match.as_deref(),
-                    req_accepts_gzip,
-                )
-                .await?;
+                let norm = Site::normalize_dir_key(&key);
+                if let Some(prepared) = site.dir_html.get(&norm) {
+                    write_http_prepared(
+                        &mut writer,
+                        "text/html; charset=utf-8",
+                        &prepared.bytes,
+                        prepared.gzip.as_deref(),
+                        &prepared.etag,
+                        is_head,
+                        keep_alive,
+                        req_if_none_match.as_deref(),
+                        req_accepts_gzip,
+                    )
+                    .await?;
+                } else {
+                    let title = format!("Index of {key}");
+                    let html = render::html::render_directory(&cfg, &title, &entries);
+                    write_http_ex(
+                        &mut writer,
+                        200,
+                        "OK",
+                        "text/html; charset=utf-8",
+                        html.as_bytes(),
+                        is_head,
+                        keep_alive,
+                        req_if_none_match.as_deref(),
+                        req_accepts_gzip,
+                    )
+                    .await?;
+                }
             }
-            ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes }) => {
-                write_http_ex(
+            ResolvedTarget::Static(StaticEntry::InMemory {
+                mime,
+                bytes,
+                gzip,
+                etag,
+            }) => {
+                write_http_prepared(
                     &mut writer,
-                    200,
-                    "OK",
                     mime,
                     &bytes,
+                    gzip.as_deref(),
+                    &etag,
                     is_head,
                     keep_alive,
                     req_if_none_match.as_deref(),
@@ -1271,6 +1297,50 @@ async fn write_http<W: AsyncWrite + Unpin>(
     keep_alive: bool,
 ) -> std::io::Result<()> {
     write_http_ex(writer, code, reason, content_type, body, is_head, keep_alive, None, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_http_prepared<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    content_type: &str,
+    bytes: &[u8],
+    gzip: Option<&[u8]>,
+    etag: &str,
+    is_head: bool,
+    keep_alive: bool,
+    if_none_match: Option<&str>,
+    client_accepts_gzip: bool,
+) -> std::io::Result<()> {
+    let cache_hdr = cache_control_for(content_type);
+    let vary_hdr = if is_compressible_mime(content_type) {
+        "Vary: Accept-Encoding\r\n"
+    } else {
+        ""
+    };
+    if let Some(inm) = if_none_match
+        && if_none_match_matches(inm, etag)
+    {
+        let head = format!(
+            "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\n{cache_hdr}{vary_hdr}X-Content-Type-Options: nosniff\r\n{}\r\n",
+            connection_hdr(keep_alive)
+        );
+        return write_all_timed(writer, head.as_bytes()).await;
+    }
+
+    let (payload, enc_hdr): (&[u8], &str) = match (client_accepts_gzip, gzip) {
+        (true, Some(gz)) => (gz, "Content-Encoding: gzip\r\n"),
+        _ => (bytes, ""),
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{enc_hdr}{vary_hdr}ETag: {etag}\r\n{cache_hdr}X-Content-Type-Options: nosniff\r\n{}\r\n",
+        payload.len(),
+        connection_hdr(keep_alive)
+    );
+    if is_head {
+        write_all_timed(writer, head.as_bytes()).await
+    } else {
+        write_head_and_body_timed(writer, head.as_bytes(), payload).await
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1395,7 +1465,7 @@ async fn handle_gopher(
     let site = current_site(&site_handle);
 
     match resolve_target(&cfg, &site, selector, with_wrapper.as_deref()) {
-        ResolvedTarget::Doc { doc, format } => {
+        ResolvedTarget::Doc { doc, format, .. } => {
             let eff = if wants_txt_query {
                 SeshaoFormat::Txt
             } else {
@@ -1515,20 +1585,31 @@ async fn handle_finger(
     }
 
     match resolve_target(&cfg, &site, &target_path, with_wrapper.as_deref()) {
-        ResolvedTarget::Doc { doc, format } => {
-            let body = render_with_format(
-                &cfg,
-                &doc,
-                format,
-                "finger",
-                &host,
-                port,
-                &target_path,
-                &base_url,
-                None,
-            )
-            .1;
-            write_all_timed(&mut writer, &body).await
+        ResolvedTarget::Doc {
+            doc,
+            pre_finger,
+            format,
+            ..
+        } => {
+            if matches!(format, SeshaoFormat::Native | SeshaoFormat::Txt)
+                && let Some(bytes) = pre_finger
+            {
+                write_all_timed(&mut writer, &bytes).await
+            } else {
+                let body = render_with_format(
+                    &cfg,
+                    &doc,
+                    format,
+                    "finger",
+                    &host,
+                    port,
+                    &target_path,
+                    &base_url,
+                    None,
+                )
+                .1;
+                write_all_timed(&mut writer, &body).await
+            }
         }
         ResolvedTarget::Dir { .. } => {
             if let Some(level) = site.finger_levels.get(&dir_key) {
@@ -1626,25 +1707,38 @@ async fn handle_spartan(
     let site = current_site(&site_handle);
 
     match resolve_target(&cfg, &site, req_path, with_wrapper.as_deref()) {
-        ResolvedTarget::Doc { doc, format } => {
-            let (ct, body) = render_with_format(
-                &cfg,
-                &doc,
-                format,
-                "spartan",
-                &host,
-                port,
-                req_path,
-                &base_url,
-                None,
-            );
-            write_head_and_body_timed(&mut writer, format!("2 {ct}\r\n").as_bytes(), &body).await
+        ResolvedTarget::Doc {
+            doc,
+            pre_spartan,
+            format,
+            ..
+        } => {
+            if matches!(format, SeshaoFormat::Native | SeshaoFormat::Gmi)
+                && let Some(bytes) = pre_spartan
+            {
+                write_head_and_body_timed(&mut writer, b"2 text/gemini; charset=utf-8\r\n", &bytes)
+                    .await
+            } else {
+                let (ct, body) = render_with_format(
+                    &cfg,
+                    &doc,
+                    format,
+                    "spartan",
+                    &host,
+                    port,
+                    req_path,
+                    &base_url,
+                    None,
+                );
+                write_head_and_body_timed(&mut writer, format!("2 {ct}\r\n").as_bytes(), &body)
+                    .await
+            }
         }
         ResolvedTarget::Dir { key, entries } => {
             let body = render::spartan::render_directory(&cfg, &format!("Index of {key}"), &entries);
             write_head_and_body_timed(&mut writer, b"2 text/gemini; charset=utf-8\r\n", body.as_bytes()).await
         }
-        ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes }) => {
+        ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes, .. }) => {
             write_head_and_body_timed(&mut writer, format!("2 {mime}\r\n").as_bytes(), &bytes).await
         }
         ResolvedTarget::Static(StaticEntry::OnDisk { mime, path, .. }) => {
@@ -1755,25 +1849,38 @@ async fn handle_gemini(
     let site = current_site(&site_handle);
 
     match resolve_target(&cfg, &site, req_path, with_wrapper.as_deref()) {
-        ResolvedTarget::Doc { doc, format } => {
-            let (ct, body) = render_with_format(
-                &cfg,
-                &doc,
-                format,
-                "gemini",
-                &host,
-                port,
-                req_path,
-                &base_url,
-                None,
-            );
-            write_head_and_body_timed(&mut writer, format!("20 {ct}\r\n").as_bytes(), &body).await
+        ResolvedTarget::Doc {
+            doc,
+            pre_gemini,
+            format,
+            ..
+        } => {
+            if matches!(format, SeshaoFormat::Native | SeshaoFormat::Gmi)
+                && let Some(bytes) = pre_gemini
+            {
+                write_head_and_body_timed(&mut writer, b"20 text/gemini; charset=utf-8\r\n", &bytes)
+                    .await
+            } else {
+                let (ct, body) = render_with_format(
+                    &cfg,
+                    &doc,
+                    format,
+                    "gemini",
+                    &host,
+                    port,
+                    req_path,
+                    &base_url,
+                    None,
+                );
+                write_head_and_body_timed(&mut writer, format!("20 {ct}\r\n").as_bytes(), &body)
+                    .await
+            }
         }
         ResolvedTarget::Dir { key, entries } => {
             let body = render::gemini::render_directory(&cfg, &format!("Index of {key}"), &entries);
             write_head_and_body_timed(&mut writer, b"20 text/gemini; charset=utf-8\r\n", body.as_bytes()).await
         }
-        ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes }) => {
+        ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes, .. }) => {
             write_head_and_body_timed(&mut writer, format!("20 {mime}\r\n").as_bytes(), &bytes).await
         }
         ResolvedTarget::Static(StaticEntry::OnDisk { mime, path, .. }) => {
@@ -1857,7 +1964,7 @@ pub fn render_ansi_route(
             }
             (s, links, None, None)
         }
-        ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes }) => {
+        ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes, .. }) => {
             const MAX_ANSI_STATIC_BYTES: usize = 256 * 1024;
             if !mime.starts_with("text/")
                 && !mime.starts_with("application/json")
