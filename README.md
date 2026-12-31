@@ -48,6 +48,7 @@ Add to your Emacs config (and put `target/debug/seshao-lsp` or `target/release/s
 
 ## Server Notes
 
+- **Conditional HTTPS upgrade (`Upgrade-Insecure-Requests: 1`):** When HTTPS is active, HTTP requests targeting `public_host` (or `www.<public_host>`) that send `Upgrade-Insecure-Requests: 1` receive a single-hop `307 Temporary Redirect` to `https://<public_host><path>` with `Vary: Upgrade-Insecure-Requests`. Plain HTTP/retro clients, ACME HTTP-01 challenges, and direct-IP requests (without matching `Host`) continue to be served natively over HTTP with no redirect.
 - **Finger level linearization** (server rendering choice, not part of `SPEC.md`): requesting `/` or a directory path (e.g., `/sub/`) linearizes all `.seshao` posts directly at that level in reverse chronological order (`:-created-at`, newest first) and appends links to nested subdirectories. Finger output strips ANSI CSI sequences and C0/DEL control characters.
 - **In-memory feeds** (zero on-disk state): `build_site()` generates `/atom.xml` (Atom 1.0), `/rss.xml` (RSS 2.0), `/feed.json` (JSON Feed 1.1), and `/feed.gmi` (Gemfeed) at root and every ancestor directory with dated (`:-created-at`) posts, sorted by parsed UTC epoch. Entries use RFC 4151 `tag:<host>,<date>:<id>:v<major>` IDs when `:-id` is set (`:-version` defaults to `v1`); duplicate `:-id` values fail the build as a `seshao-garbagio`-specific linter.
 - **Docker build cache:** `Dockerfile` uses BuildKit cache mounts for Cargo registry/git/target so incremental rebuilds only recompile changed crates.

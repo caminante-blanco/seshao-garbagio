@@ -349,9 +349,13 @@ async fn main() {
     if let Some(addr) = cfg.http_socket {
         let c = Arc::clone(&cfg);
         let sh = site_handle.clone();
+        let tls = https_tls.clone();
+        let https_base = cfg
+            .https_socket
+            .map(|a| format_base_url(&cfg, "https", a, 443));
         let gs = Arc::clone(&global_sem);
         handles.push(tokio::spawn(async move {
-            if let Err(e) = run_http(c, sh, addr, gs).await {
+            if let Err(e) = run_http(c, sh, addr, tls, https_base, gs).await {
                 eprintln!("http server error: {e}");
             }
         }));
@@ -758,13 +762,15 @@ fn render_with_format(
 }
 
 // ---------------------------------------------------------------------------
-// HTTP & HTTPS (both served natively; no redirects)
+// HTTP & HTTPS (both served natively; Upgrade-Insecure-Requests -> 307 HTTPS)
 // ---------------------------------------------------------------------------
 
 async fn run_http(
     cfg: Arc<Config>,
     site: SiteHandle,
     addr: SocketAddr,
+    https_tls: TlsHandle,
+    https_base_url: Option<String>,
     global_sem: Arc<Semaphore>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
@@ -787,9 +793,25 @@ async fn run_http(
         let sh = site.clone();
         let h = host.clone();
         let bu = base_url.clone();
+        let https_redirect_base = if current_tls(&https_tls).is_some() {
+            https_base_url.clone()
+        } else {
+            None
+        };
         tokio::spawn(async move {
             let _permits = (gp, pp);
-            let _ = handle_http_stream(stream, c, sh, "http", &h, port, &bu, peer_ip).await;
+            let _ = handle_http_stream(
+                stream,
+                c,
+                sh,
+                "http",
+                &h,
+                port,
+                &bu,
+                https_redirect_base.as_deref(),
+                peer_ip,
+            )
+            .await;
         });
     }
 }
@@ -833,7 +855,7 @@ async fn run_https(
             if let Ok(Ok(tls)) =
                 tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(stream)).await
             {
-                let _ = handle_http_stream(tls, c, sh, "https", &h, port, &bu, peer_ip).await;
+                let _ = handle_http_stream(tls, c, sh, "https", &h, port, &bu, None, peer_ip).await;
             }
         });
     }
@@ -1048,6 +1070,7 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     host: &str,
     port: u16,
     base_url: &str,
+    https_redirect_base: Option<&str>,
     peer_ip: std::net::IpAddr,
 ) -> std::io::Result<()> {
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -1102,6 +1125,7 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         let mut conn_close = false;
         let mut conn_keep_alive = false;
         let mut req_accepts_gzip = false;
+        let mut req_upgrade_insecure = false;
         let mut req_if_none_match: Option<&str> = None;
         let mut headers_json = String::with_capacity(256);
         headers_json.push('{');
@@ -1136,6 +1160,8 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     && key_b.eq_ignore_ascii_case(b"if-none-match")
                 {
                     req_if_none_match = std::str::from_utf8(val_b).ok();
+                } else if key_b.eq_ignore_ascii_case(b"upgrade-insecure-requests") && val_b == b"1" {
+                    req_upgrade_insecure = true;
                 }
                 if logged_hdr_bytes < 2048 {
                     if headers_json.len() > 1 {
@@ -1269,7 +1295,10 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
 
-        // Native 301 redirect: www.<configured-host> -> <configured-host> (no open redirect).
+        // Native redirect: www.<configured-host> -> <configured-host> (no open redirect).
+        // When HTTPS is active on HTTP, honor `Upgrade-Insecure-Requests: 1` with a
+        // single-hop `307` + `Vary: Upgrade-Insecure-Requests` so modern browsers upgrade
+        // while plain HTTP/retro clients remain completely unaffected.
         if !handled_early
             && let Some(h) = req_host
         {
@@ -1280,14 +1309,47 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     && req_path.starts_with('/')
                     && target_host.eq_ignore_ascii_case(host)
                 {
-                    let loc = format!("{base_url}{req_path}");
+                    let (code, reason, loc, vary) =
+                        match (scheme, req_upgrade_insecure, https_redirect_base) {
+                            ("http", true, Some(h_base)) => (
+                                307,
+                                "Temporary Redirect",
+                                format!("{h_base}{req_path}"),
+                                "Vary: Upgrade-Insecure-Requests\r\n",
+                            ),
+                            ("http", false, Some(_)) => (
+                                301,
+                                "Moved Permanently",
+                                format!("{base_url}{req_path}"),
+                                "Vary: Upgrade-Insecure-Requests\r\n",
+                            ),
+                            _ => (
+                                301,
+                                "Moved Permanently",
+                                format!("{base_url}{req_path}"),
+                                "",
+                            ),
+                        };
                     let resp = format!(
-                        "HTTP/1.1 301 Moved Permanently\r\nLocation: {loc}\r\nContent-Length: 0\r\n{}\r\n",
+                        "HTTP/1.1 {code} {reason}\r\nLocation: {loc}\r\n{vary}Content-Length: 0\r\n{}\r\n",
                         connection_hdr(keep_alive)
                     );
                     write_all_timed(&mut writer, resp.as_bytes()).await?;
                     handled_early = true;
                 }
+            } else if scheme == "http"
+                && req_upgrade_insecure
+                && req_path.starts_with('/')
+                && bare.eq_ignore_ascii_case(host)
+                && let Some(h_base) = https_redirect_base
+            {
+                let loc = format!("{h_base}{req_path}");
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {loc}\r\nVary: Upgrade-Insecure-Requests\r\nContent-Length: 0\r\n{}\r\n",
+                    connection_hdr(keep_alive)
+                );
+                write_all_timed(&mut writer, resp.as_bytes()).await?;
+                handled_early = true;
             }
         }
 
@@ -2673,6 +2735,7 @@ mod tests {
             "walkercwhite.com",
             80,
             "http://walkercwhite.com",
+            None,
             peer_ip,
         ));
 
@@ -2702,5 +2765,152 @@ mod tests {
         assert_eq!(text.matches("HTTP/1.1 200 OK").count(), 2);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    async fn send_upgrade_test_req(
+        scheme: &'static str,
+        https_redirect_base: Option<&'static str>,
+        raw_req: &str,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "seshao-upgrade-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        fs::write(tmp.join("index.seshao"), "(text [Hello])\n").unwrap();
+
+        let cfg = Arc::new(Config {
+            content_root: tmp.canonicalize().unwrap(),
+            http_socket: None,
+            https_socket: None,
+            gopher_socket: None,
+            finger_socket: None,
+            spartan_socket: None,
+            gemini_socket: None,
+            telnet_socket: None,
+            ssh_socket: None,
+            https_cert: None,
+            https_key: None,
+            gemini_cert: None,
+            gemini_key: None,
+            ssh_host_key: None,
+            acme_webroot: None,
+            site_title: "Test".to_string(),
+            site_author: None,
+            public_host: Some("walkercwhite.com".to_string()),
+            seshao_prefix: "/s".to_string(),
+            max_connections: 100,
+            max_http_connections: 100,
+            max_other_connections: 100,
+            max_ssh_connections: 100,
+            custom_logic: seshao_garbagio::config::CustomLogicConfig::default(),
+        });
+        let site = Arc::new(build_site(&cfg, "finger://walkercwhite.com").unwrap());
+        let sh: SiteHandle = Arc::new(RwLock::new(site));
+
+        let (mut client, server) = tokio::io::duplex(16 * 1024);
+        let base_url = format!("{scheme}://walkercwhite.com");
+        let port = if scheme == "https" { 443 } else { 80 };
+        let peer_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let task = tokio::spawn(async move {
+            handle_http_stream(
+                server,
+                cfg,
+                sh,
+                scheme,
+                "walkercwhite.com",
+                port,
+                &base_url,
+                https_redirect_base,
+                peer_ip,
+            )
+            .await
+        });
+
+        client.write_all(raw_req.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        task.await.unwrap().unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        resp
+    }
+
+    #[tokio::test]
+    async fn http_upgrades_when_header_present() {
+        let resp = send_upgrade_test_req(
+            "http",
+            Some("https://walkercwhite.com"),
+            "GET /posts/?a=1 HTTP/1.1\r\nHost: walkercwhite.com\r\nUpgrade-Insecure-Requests: 1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 307 Temporary Redirect\r\n"), "{resp}");
+        assert!(resp.contains("Location: https://walkercwhite.com/posts/?a=1\r\n"), "{resp}");
+        assert!(resp.contains("Vary: Upgrade-Insecure-Requests\r\n"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn http_serves_normally_without_upgrade_header() {
+        let resp = send_upgrade_test_req(
+            "http",
+            Some("https://walkercwhite.com"),
+            "GET / HTTP/1.1\r\nHost: walkercwhite.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn http_www_single_hop_upgrade() {
+        let resp = send_upgrade_test_req(
+            "http",
+            Some("https://walkercwhite.com"),
+            "GET /hello HTTP/1.1\r\nHost: www.walkercwhite.com\r\nUpgrade-Insecure-Requests: 1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 307 Temporary Redirect\r\n"), "{resp}");
+        assert!(resp.contains("Location: https://walkercwhite.com/hello\r\n"), "{resp}");
+        assert!(resp.contains("Vary: Upgrade-Insecure-Requests\r\n"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn http_www_without_upgrade_stays_301_http() {
+        let resp = send_upgrade_test_req(
+            "http",
+            Some("https://walkercwhite.com"),
+            "GET /hello HTTP/1.1\r\nHost: www.walkercwhite.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 301 Moved Permanently\r\n"), "{resp}");
+        assert!(resp.contains("Location: http://walkercwhite.com/hello\r\n"), "{resp}");
+        assert!(resp.contains("Vary: Upgrade-Insecure-Requests\r\n"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn http_ip_host_not_redirected() {
+        let resp = send_upgrade_test_req(
+            "http",
+            Some("https://walkercwhite.com"),
+            "GET / HTTP/1.1\r\nHost: 192.9.238.246\r\nUpgrade-Insecure-Requests: 1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn http_no_redirect_when_https_disabled() {
+        let resp = send_upgrade_test_req(
+            "http",
+            None,
+            "GET / HTTP/1.1\r\nHost: walkercwhite.com\r\nUpgrade-Insecure-Requests: 1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
     }
 }
