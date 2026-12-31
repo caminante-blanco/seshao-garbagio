@@ -605,8 +605,10 @@ pub fn render_directory(
     port: u16,
 ) -> String {
     let mut out = String::new();
-    out.push_str(&format!("iSESHAO Directory\t\t{host}\t{port}\r\n"));
-    out.push_str(&format!("i----------------\t\t{host}\t{port}\r\n"));
+    let title = cfg.site_title.replace(['\t', '\r', '\n'], " ");
+    let rule = "-".repeat(title.chars().count().max(3));
+    out.push_str(&format!("i{title}\t\t{host}\t{port}\r\n"));
+    out.push_str(&format!("i{rule}\t\t{host}\t{port}\r\n"));
     for (name, href, is_dir) in entries {
         if *is_dir {
             out.push_str(&format!("1{name}\t{href}\t{host}\t{port}\r\n"));

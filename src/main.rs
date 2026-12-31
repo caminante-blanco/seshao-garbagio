@@ -2255,7 +2255,7 @@ pub fn render_ansi_route(
                 && !mime.starts_with("application/feed+json")
             {
                 return (
-                    format!("Binary file ({mime}, {} bytes) — download over HTTP/HTTPS/Gemini/Gopher.\r\n", bytes.len()),
+                    format!("Binary file ({mime}, {} bytes) — cannot display here.\r\n", bytes.len()),
                     Vec::new(),
                     None,
                     None,
@@ -2288,7 +2288,7 @@ pub fn render_ansi_route(
         }
         ResolvedTarget::Static(StaticEntry::OnDisk { mime, .. }) => {
             (
-                format!("File too large to display over ANSI/SSH ({mime}) — download over HTTP/HTTPS/Gemini/Gopher.\r\n"),
+                format!("File too large to display here ({mime}).\r\n"),
                 Vec::new(),
                 None,
                 None,
@@ -2517,7 +2517,8 @@ async fn handle_telnet(
                 }
                 TelnetEvent::AreYouThere => {
                     last_was_cr = false;
-                    write_all_timed(&mut writer, b"\r\n[SESHAO is here]\r\n> ").await?;
+                    let ayt = format!("\r\n[{}]\r\n> ", cfg.site_title);
+                    write_all_timed(&mut writer, ayt.as_bytes()).await?;
                 }
                 TelnetEvent::WindowSize(_, _) => {}
                 TelnetEvent::Data(b)
