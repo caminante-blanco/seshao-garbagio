@@ -8,9 +8,9 @@ This is the minimal contract implemented by `seshao-garbagio`. It captures the d
 - **Comments:** `@` through the end of the line.
 - **Strings:** `[...]`, multiline allowed, with balanced nesting (nested `[` `]` pairs such as `[vec![1, 2]]` require no escaping). Supported escapes: `\[`, `\]`, `\\`, `\n`, `\t`, `\r`. Whitespace inside strings is significant and explicit.
 - **Keys:** `:-name` (prefix `:-`). Used for options and metadata entries. Keys always take a following value expression.
-- **Explicit symbols:** `:name` (prefix `:`, not `:-`). Represents callable forms, built-in constants, or parameter references.
-- **Bare atoms:** Any other contiguous token delimited by whitespace, `(`, `)`, `[`, `]`, or `@` (e.g., `heading`, `#`, `+`, `=`, `1`, `345456`, `2026-12-27`, `input`).
-- **Head-position rule:** Immediately after `(`, a bare atom is treated as `:atom`. Example: `(# 345456)` is equivalent to `(:# 345456)`.
+- **Explicit symbols:** `:name` (prefix `:`, not `:-`). Represents callable forms, built-in constants, macro/dynamic/rest names, or parameter references.
+- **Bare atoms:** Any other contiguous token delimited by whitespace, `(`, `)`, `[`, `]`, or `@` (e.g., `heading`, `#`, `+`, `=`, `1`, `345456`, `2026-12-27`, `dark`). Outside head position, bare atoms are strictly literal data and never resolve parameters, dynamic slots, or macros.
+- **Head-position rule:** Immediately after `(`, a bare atom is treated as `:atom`. This is the **only** place the `:` prefix is optional. Example: `(# 345456)` is equivalent to `(:# 345456)`, and `(param)` is equivalent to `(:param)`.
 - **Grouping:** `(` followed by `(` is an ordered sequence of form expressions (e.g., `(ul ((text "a") (italic "b")))`).
 
 ## 2. Evaluation Model
@@ -20,16 +20,16 @@ Evaluation is static macro expansion with no control flow. It produces a core AS
 ### `def` (canonical 4-element form)
 
 ```lisp
-(def :name (params...) (pre-eval...) (body))
+(def :name (:params...) (pre-eval...) (body))
 ```
 
-1. `params`: zero or more parameter names (`:` prefix optional). `:_` marks an intentionally ignored parameter and cannot be referenced. A trailing `:rest <name>` captures `0..N` remaining arguments as hygienic thunks that splice flat wherever `:<name>` is referenced (e.g., `(def :ref (:rest args) () (foreground (# 8ec07c) (ref :args)))`).
+1. `params`: zero or more `:`-prefixed parameter names. `:_` marks an intentionally ignored parameter and cannot be referenced. A trailing `:rest :name` captures `0..N` remaining arguments as hygienic thunks that splice flat wherever `:name` is referenced (e.g., `(def :ref (:rest :args) () (foreground (# 8ec07c) (ref :args)))`).
 2. `pre-eval`: a group of zero or more local definitions (`def`, `*`, or `clear-namespace`) evaluated in a child scope before `body`.
 3. `body`: a single form expression (or grouped expression).
 4. **Outer-scope-until-done (lexical macros):** `:name` is not visible inside its own definition. References to `:name` (and other macros) inside `body` resolve lexically from where `def` was defined, preventing self-recursion and mutual-recursion cycles while allowing nested shadowing/wrapping.
 5. **Non-eager substitution:** Arguments passed to a user-defined form are not eagerly evaluated beforehand. When `:param` (or `(param)`) is expanded inside `body`, the argument AST is evaluated inside the active extended environment.
-6. **Dynamic value slots (`*`):** `(* :name value)` binds a dynamically scoped value for deeper evaluation in the current scope; `(* :name)` reads it from the call-site scope (restored automatically when the scope exits). Because `*` holds values rather than macros, it cannot create recursion cycles. Top-level `(* :background (# hex))`, `(* :foreground (# hex))`, `(* :font [...])`, and `(* :font-size (+ size))` (in upstream `.seshao`, top-level document scope, or a `:-with` wrapper's `pre-eval`) set the document's page-level defaults; bindings in smaller scopes only affect those subtrees.
-7. **`:clear-namespace`:** `(clear-namespace)` clears all user-defined macros for deeper evaluation in the current scope, restoring base built-ins. `(clear-namespace :name ...)` removes only the named user macro(s) in the current scope. Neither affects outer or sibling scopes.
+6. **Dynamic value slots (`*`):** `(* :name value)` binds a dynamically scoped value for deeper evaluation in the current scope; `(* :name)` reads it from the call-site scope (restored automatically when the scope exits). `:name` is a **literal** `:`-prefixed slot name in a namespace separate from macros and parameters (it is never evaluated as a macro or parameter). Because `*` holds values rather than macros, it cannot create recursion cycles. Top-level `(* :background (# hex))`, `(* :foreground (# hex))`, `(* :font [...])`, and `(* :font-size (+ size))` (in upstream `.seshao`, top-level document scope, or a `:-with` wrapper's `pre-eval`) set the document's page-level defaults; bindings in smaller scopes only affect those subtrees.
+7. **`:clear-namespace`:** `(clear-namespace)` clears all user-defined macros for deeper evaluation in the current scope, restoring base built-ins. `(clear-namespace :name ...)` removes only the named `:`-prefixed user macro(s) in the current scope. Neither affects outer or sibling scopes, nor dynamic `*` slots.
 8. **Upstream lookup:** Implementations load `.seshao` dotfiles from the configured content root down to the document's parent directory (closer directories override farther ones). Lookup never escapes the content root. Direct protocol requests for `.seshao` dotfiles are allowed and return the raw file text (other dotfiles such as `.git` or `.env` are not exposed).
 
 ## 3. Values & Constants

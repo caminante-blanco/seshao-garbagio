@@ -135,18 +135,18 @@ const BUILTINS: &[BuiltinDoc] = &[
     },
     BuiltinDoc {
         name: "def",
-        signature: "(def :name (params... [:rest args]) (pre-eval...) (body))",
-        doc: "Canonical 4-element lexical macro definition. Outer-scope-until-done; non-eager arguments. Trailing `:rest <name>` captures 0..N extra args as hygienic splicing thunks.",
+        signature: "(def :name (:params... [:rest :args]) (pre-eval...) (body))",
+        doc: "Canonical 4-element lexical macro definition. Outer-scope-until-done; non-eager arguments. Requires ':' on macro name and all params. Trailing `:rest :name` captures 0..N extra args as hygienic splicing thunks.",
     },
     BuiltinDoc {
         name: "*",
         signature: "(* :name) | (* :name value)",
-        doc: "Dynamically scoped value slot (read with 1 arg, bind for deeper scope with 2 args).",
+        doc: "Dynamically scoped value slot (read with 1 arg, bind for deeper scope with 2 args). `:name` is a literal ':'-prefixed slot name in a separate namespace from macros/params.",
     },
     BuiltinDoc {
         name: "clear-namespace",
         signature: "(clear-namespace [:name ...])",
-        doc: "Resets all user bindings (or only the named symbol(s)) for deeper evaluation in the current scope.",
+        doc: "Resets all user macro bindings (or only the named ':'-prefixed macro(s)) for deeper evaluation in the current scope. Does not clear dynamic `*` slots.",
     },
     BuiltinDoc {
         name: "+",
@@ -170,7 +170,7 @@ const CONSTANTS: &[(&str, &str)] = &[
     ("false", "Boolean false constant."),
     ("newline", "Newline constant equivalent to \"\\n\"."),
     ("_", "Wildcard / intentionally ignored parameter."),
-    ("rest", "Trailing parameter binder in def params capturing 0..N remaining args as hygienic splicing thunks (e.g. (def :ref (:rest args) () (ref :args)))."),
+    ("rest", "Trailing parameter binder in def params capturing 0..N remaining args as hygienic splicing thunks (e.g. (def :ref (:rest :args) () (ref :args)))."),
 ];
 
 const COMMON_KEYS: &[(&str, &str)] = &[

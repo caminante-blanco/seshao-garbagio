@@ -365,10 +365,10 @@ mod tests {
     #[test]
     fn bake_round_trips_macros_and_nested_brackets_without_env() {
         let src = r#"
-        (def :gruvbox (input)
-          ((def :heading (level body) ()
+        (def :gruvbox (:input)
+          ((def :heading (:level :body) ()
              (heading :level (foreground (# 458588) :body)))
-           (def :italic (body) ()
+           (def :italic (:body) ()
              (italic (foreground (# d79921) :body))))
           (input))
 

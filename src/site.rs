@@ -572,7 +572,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("seshao_site_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
-        fs::write(tmp.join(".seshao"), "(* :background (# fbf1c7))\n(def :dark (x) ((* :background (# 282828))) (x))\n").unwrap();
+        fs::write(tmp.join(".seshao"), "(* :background (# fbf1c7))\n(def :dark (:x) ((* :background (# 282828))) (x))\n").unwrap();
         fs::write(tmp.join(".env"), "SECRET=nope\n").unwrap();
         fs::write(tmp.join("index.seshao"), "(metadata :-title [Hi])\n(text [Hello])\n").unwrap();
         fs::write(tmp.join("hello.txt"), "world").unwrap();

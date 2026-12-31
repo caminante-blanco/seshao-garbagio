@@ -328,12 +328,12 @@ fn apply_clear_namespace(args: &[Expr], env: &mut Env) -> Result<(), EvalError> 
     }
     for arg in args {
         match arg {
-            Expr::Sym(s) | Expr::Atom(s) => {
+            Expr::Sym(s) => {
                 env.macros.remove(strip_colon(s));
             }
             other => {
                 return Err(err(format!(
-                    "clear-namespace expects symbol argument(s), got {other:?}"
+                    "clear-namespace expects ':'-prefixed symbol argument(s), got {other:?}"
                 )));
             }
         }
@@ -351,8 +351,12 @@ fn register_def(items: &[Expr], env: &mut Env) -> Result<(), EvalError> {
     }
 
     let name = match &items[1] {
-        Expr::Sym(s) | Expr::Atom(s) => strip_colon(s).to_string(),
-        other => return Err(err(format!("def name must be a symbol, got {other:?}"))),
+        Expr::Sym(s) => strip_colon(s).to_string(),
+        other => {
+            return Err(err(format!(
+                "def name must be a ':'-prefixed symbol, got {other:?}"
+            )));
+        }
     };
 
     let (params, rest_param) = match &items[2] {
@@ -362,17 +366,17 @@ fn register_def(items: &[Expr], env: &mut Env) -> Result<(), EvalError> {
             let mut i = 0;
             while i < list.len() {
                 match &list[i] {
-                    Expr::Sym(s) | Expr::Atom(s) => {
+                    Expr::Sym(s) => {
                         let name = strip_colon(s);
                         if name == "rest" {
                             let Some(next) = list.get(i + 1) else {
                                 return Err(err(":rest requires a trailing parameter name"));
                             };
                             let rest_name = match next {
-                                Expr::Sym(ns) | Expr::Atom(ns) => strip_colon(ns).to_string(),
+                                Expr::Sym(ns) => strip_colon(ns).to_string(),
                                 other => {
                                     return Err(err(format!(
-                                        ":rest parameter must be a symbol, got {other:?}"
+                                        ":rest parameter must be a ':'-prefixed symbol, got {other:?}"
                                     )));
                                 }
                             };
@@ -387,7 +391,7 @@ fn register_def(items: &[Expr], env: &mut Env) -> Result<(), EvalError> {
                     }
                     other => {
                         return Err(err(format!(
-                            "def parameter must be a symbol, got {other:?}"
+                            "def parameter must be a ':'-prefixed symbol, got {other:?}"
                         )));
                     }
                 }
@@ -422,10 +426,10 @@ fn eval_dynamic(args: &[Expr], env: &mut Env, depth: usize) -> Result<EvalResult
     match args {
         [name_expr] => {
             let name = match name_expr {
-                Expr::Sym(s) | Expr::Atom(s) => strip_colon(s),
+                Expr::Sym(s) => strip_colon(s),
                 other => {
                     return Err(err(format!(
-                        "'(* :name)' expects a symbol, got {other:?}"
+                        "'(* :name)' expects a ':'-prefixed symbol, got {other:?}"
                     )));
                 }
             };
@@ -438,10 +442,10 @@ fn eval_dynamic(args: &[Expr], env: &mut Env, depth: usize) -> Result<EvalResult
         }
         [name_expr, val_expr] => {
             let name = match name_expr {
-                Expr::Sym(s) | Expr::Atom(s) => strip_colon(s).to_string(),
+                Expr::Sym(s) => strip_colon(s).to_string(),
                 other => {
                     return Err(err(format!(
-                        "'(* :name val)' expects a symbol, got {other:?}"
+                        "'(* :name val)' expects a ':'-prefixed symbol, got {other:?}"
                     )));
                 }
             };
@@ -461,16 +465,7 @@ fn eval_expr(expr: &Expr, env: &mut Env, depth: usize) -> Result<EvalResult, Eva
     match expr {
         Expr::Str(s) => Ok(EvalResult::Nodes(vec![Node::Text(s.clone())])),
         Expr::Sym(s) => eval_sym(s, env, depth),
-        Expr::Atom(a) => {
-            if let Some(thunk) = env.params.get(a).cloned() {
-                let mut t_env = thunk.env.clone();
-                return eval_expr(&thunk.expr, &mut t_env, depth + 1);
-            }
-            if let Some(rest) = env.rest_params.get(a).cloned() {
-                return eval_rest_nodes(&rest, depth + 1);
-            }
-            Ok(EvalResult::Val(Value::Sym(a.clone())))
-        }
+        Expr::Atom(a) => Ok(EvalResult::Val(Value::Sym(a.clone()))),
         Expr::Key(k) => Err(err(format!("unexpected key ':-{k}' outside key-value position"))),
         Expr::List(items) => {
             if items.is_empty() {
@@ -521,7 +516,7 @@ fn eval_expr(expr: &Expr, env: &mut Env, depth: usize) -> Result<EvalResult, Eva
 fn expand_call_args<'a>(args: &'a [Expr], env: &Env) -> Vec<CallArg<'a>> {
     let mut out = Vec::with_capacity(args.len());
     for expr in args {
-        if let Expr::Sym(s) | Expr::Atom(s) = expr
+        if let Expr::Sym(s) = expr
             && let Some(rest) = env.rest_params.get(strip_colon(s))
         {
             for thunk in rest.iter() {
@@ -691,13 +686,7 @@ fn eval_macro(
 fn eval_value(expr: &Expr, env: &mut Env, depth: usize) -> Result<Value, EvalError> {
     match expr {
         Expr::Str(s) => Ok(Value::Str(s.clone())),
-        Expr::Atom(a) => {
-            if let Some(thunk) = env.params.get(a).cloned() {
-                let mut t_env = thunk.env.clone();
-                return eval_value_from_result(eval_expr(&thunk.expr, &mut t_env, depth + 1)?);
-            }
-            Ok(Value::Sym(a.clone()))
-        }
+        Expr::Atom(a) => Ok(Value::Sym(a.clone())),
         Expr::Sym(s) => eval_value_from_result(eval_sym(s, env, depth)?),
         Expr::List(_) => eval_value_from_result(eval_expr(expr, env, depth)?),
         Expr::Key(k) => Err(err(format!("unexpected key ':-{k}' as value"))),
@@ -1176,10 +1165,10 @@ mod tests {
     #[test]
     fn gruvbox_theme_shadows_without_recursion_and_cascades() {
         let src = r#"
-        (def :gruvbox (input)
-          ((def :heading (level body) ()
+        (def :gruvbox (:input)
+          ((def :heading (:level :body) ()
              (heading :level (foreground (# 458899) :body)))
-           (def :italic (body) ()
+           (def :italic (:body) ()
              (italic (foreground (# 345678) :body))))
           (input))
 
@@ -1212,9 +1201,9 @@ mod tests {
     fn dynamic_value_slots_override_inside_lexical_macros() {
         let src = r#"
         (* :heading-color (# 458588))
-        (def :heading (level body) ()
+        (def :heading (:level :body) ()
           (heading :level (foreground (* :heading-color) :body)))
-        (def :dark (input)
+        (def :dark (:input)
           ((* :heading-color (# 83a598)))
           (input))
 
@@ -1258,7 +1247,7 @@ mod tests {
         (* :foreground (# 3c3836))
         (* :font [serif])
         (* :font-size (+ 1))
-        (def :dark (input)
+        (def :dark (:input)
           ((* :background (# 282828))
            (* :foreground (# ebdbb2))
            (* :font [monospace])
@@ -1284,8 +1273,8 @@ mod tests {
     #[test]
     fn clear_namespace_is_scoped_deeper_only() {
         let src = r#"
-        (def :italic (x) () (bold :x))
-        (def :raw (x) ((clear-namespace)) (x))
+        (def :italic (:x) () (bold :x))
+        (def :raw (:x) ((clear-namespace)) (x))
         (italic [before])
         (raw (italic [inside]))
         (italic [after])
@@ -1304,9 +1293,9 @@ mod tests {
     #[test]
     fn clear_namespace_with_symbol_clears_only_targeted_binding() {
         let src = r#"
-        (def :italic (x) () (bold :x))
-        (def :strikethrough (x) () (literal :x))
-        (def :reset-italic (x) ((clear-namespace :italic)) (x))
+        (def :italic (:x) () (bold :x))
+        (def :strikethrough (:x) () (literal :x))
+        (def :reset-italic (:x) ((clear-namespace :italic)) (x))
         (reset-italic ((italic [plain]) (strikethrough [kept])))
         (italic [still-bold])
         "#;
@@ -1324,7 +1313,7 @@ mod tests {
     #[test]
     fn wildcard_param_cannot_be_referenced() {
         let src = r#"
-        (def :bad (_) () (text :_))
+        (def :bad (:_) () (text :_))
         (bad [oops])
         "#;
         assert!(eval_document_str(src, Env::new()).is_err());
@@ -1381,8 +1370,8 @@ mod tests {
     #[test]
     fn with_wrapper_applies_to_target_document_and_preserves_metadata() {
         let src = r#"
-        (def :alt (input)
-          ((def :italic (b) () (bold :b)))
+        (def :alt (:input)
+          ((def :italic (:b) () (bold :b)))
           (input))
         (metadata :-title [Wrapped])
         (italic [hi])
@@ -1451,7 +1440,7 @@ mod tests {
     #[test]
     fn rest_param_wraps_ref_preserving_all_options() {
         let src = r#"
-(def :ref (:rest args) ()
+(def :ref (:rest :args) ()
   (foreground (# 8ec07c) (ref :args)))
 (ref :-uri [https://example.com] :-inline :true [Example])
 (ref :-seshao [/index] :-with :dark [Dark])
@@ -1487,12 +1476,12 @@ mod tests {
     #[test]
     fn rest_param_with_fixed_and_wildcard_and_hygienic_forwarding() {
         let src = r#"
-(def :ext-link (url :rest args) ()
+(def :ext-link (:url :rest :args) ()
   (ref :-uri :url :args))
-(def :outer (u :rest more) ()
+(def :outer (:u :rest :more) ()
   (ext-link :u :more))
 (outer [https://example.com] :-inline :false [Hi])
-(def :drop-first (_ :rest tail) ()
+(def :drop-first (:_ :rest :tail) ()
   (bold :tail))
 (drop-first [ignored] [A] [B])
 (drop-first [only-one])
@@ -1517,17 +1506,17 @@ mod tests {
     #[test]
     fn rest_param_validation_errors() {
         assert!(eval_document_str("(def :bad (:rest) () (text [x]))", Env::new()).is_err());
-        assert!(eval_document_str("(def :bad (:rest a b) () (text [x]))", Env::new()).is_err());
-        let src = "(def :need1 (a :rest more) () (text :a :more))\n(need1)";
+        assert!(eval_document_str("(def :bad (:rest :a :b) () (text [x]))", Env::new()).is_err());
+        let src = "(def :need1 (:a :rest :more) () (text :a :more))\n(need1)";
         assert!(eval_document_str(src, Env::new()).is_err());
     }
 
     #[test]
     fn rest_param_splices_in_grouped_body_and_direct_body() {
         let src = r#"
-(def :seq (:rest body) () ((text [pre:]) :body))
+(def :seq (:rest :body) () ((text [pre:]) :body))
 (seq [one] [two])
-(def :pass (:rest body) () :body)
+(def :pass (:rest :body) () :body)
 (pass [alpha] [beta])
 "#;
         let doc = eval_document_str(src, Env::new()).unwrap();
@@ -1539,6 +1528,28 @@ mod tests {
                 Node::Text("two".into()),
                 Node::Text("alpha".into()),
                 Node::Text("beta".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn strict_colon_rule_rejects_bare_binders_and_keeps_bare_atoms_literal() {
+        assert!(eval_document_str("(def foo () () (text [x]))", Env::new()).is_err());
+        assert!(eval_document_str("(def :foo (x) () :x)", Env::new()).is_err());
+        assert!(eval_document_str("(def :foo (:rest args) () :args)", Env::new()).is_err());
+        assert!(eval_document_str("(* bg (# 000000))", Env::new()).is_err());
+        assert!(eval_document_str("(* :bg (# 000000))\n(* bg)", Env::new()).is_err());
+        assert!(eval_document_str("(clear-namespace foo)", Env::new()).is_err());
+
+        // Outside head position, bare `x` is a literal atom even when `:x` is bound.
+        let src = "(def :echo (:x) () (text :x [ ] x))\n(echo [hi])";
+        let doc = eval_document_str(src, Env::new()).unwrap();
+        assert_eq!(
+            doc.body,
+            vec![
+                Node::Text("hi".into()),
+                Node::Text(" ".into()),
+                Node::Text("x".into()),
             ]
         );
     }
