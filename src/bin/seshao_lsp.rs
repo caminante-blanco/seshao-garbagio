@@ -199,6 +199,15 @@ struct DefLocation {
 }
 
 #[derive(Debug, Clone)]
+struct DynamicLocation {
+    name: String,
+    uri: String,
+    line: u32,
+    col: u32,
+    end_col: u32,
+}
+
+#[derive(Debug, Clone)]
 struct HeadingSymbol {
     text: String,
     line: u32,
@@ -322,6 +331,36 @@ impl Server {
         defs
     }
 
+    fn collect_dynamics_for(&self, uri: &str, text: &str) -> Vec<DynamicLocation> {
+        let mut dyns = Vec::new();
+        if let Some(path) = uri_to_path(uri) {
+            let root = self.content_root_for(&path);
+            if let Some(parent) = path.parent()
+                && let Ok(rel) = parent.strip_prefix(&root)
+            {
+                let mut cur = root.clone();
+                let mut dirs = vec![root];
+                for comp in rel.components() {
+                    cur.push(comp);
+                    dirs.push(cur.clone());
+                }
+                for dir in dirs {
+                    let defs_path = dir.join(".seshao");
+                    if defs_path.is_file() {
+                        let defs_uri = path_to_uri(&defs_path);
+                        if defs_uri != uri
+                            && let Ok(src) = fs::read_to_string(&defs_path)
+                        {
+                            dyns.extend(scan_dynamics(&defs_uri, &src));
+                        }
+                    }
+                }
+            }
+        }
+        dyns.extend(scan_dynamics(uri, text));
+        dyns
+    }
+
     fn hover(&self, uri: &str, line: u32, character: u32) -> Value {
         let Some(text) = self.docs.get(uri) else {
             return Value::Null;
@@ -370,6 +409,20 @@ impl Server {
                 "contents": {
                     "kind": "markdown",
                     "value": format!("```seshao\n{}\n```\n{}", b.signature, b.doc)
+                }
+            });
+        }
+        let dyns = self.collect_dynamics_for(uri, text);
+        if let Some(d) = dyns.iter().rev().find(|d| d.name == clean) {
+            let src = if d.uri == uri {
+                "this file".to_string()
+            } else {
+                d.uri.clone()
+            };
+            return json!({
+                "contents": {
+                    "kind": "markdown",
+                    "value": format!("```seshao\n(* :{} ...)\n```\nDynamic slot bound in `{src}`:{}.", d.name, d.line + 1)
                 }
             });
         }
@@ -423,6 +476,17 @@ impl Server {
                     }));
                 }
             }
+            let mut seen_dyn = std::collections::HashSet::new();
+            for d in self.collect_dynamics_for(uri, text).into_iter().rev() {
+                if seen_dyn.insert(d.name.clone()) {
+                    items.push(json!({
+                        "label": format!(":{}", d.name),
+                        "kind": 6, // Variable
+                        "detail": "dynamic slot (*)",
+                        "documentation": format!("Bound in {}:{}", d.uri, d.line + 1)
+                    }));
+                }
+            }
         }
         json!({ "isIncomplete": false, "items": items })
     }
@@ -436,14 +500,24 @@ impl Server {
         };
         let clean = tok.strip_prefix(':').unwrap_or(&tok);
         let defs = self.collect_defs_for(uri, text);
-        let Some(def) = defs.iter().rev().find(|d| d.name == clean) else {
+        if let Some(def) = defs.iter().rev().find(|d| d.name == clean) {
+            return json!({
+                "uri": def.uri,
+                "range": {
+                    "start": { "line": def.line, "character": def.col },
+                    "end": { "line": def.line, "character": def.end_col }
+                }
+            });
+        }
+        let dyns = self.collect_dynamics_for(uri, text);
+        let Some(d) = dyns.iter().rev().find(|d| d.name == clean) else {
             return Value::Null;
         };
         json!({
-            "uri": def.uri,
+            "uri": d.uri,
             "range": {
-                "start": { "line": def.line, "character": def.col },
-                "end": { "line": def.line, "character": def.end_col }
+                "start": { "line": d.line, "character": d.col },
+                "end": { "line": d.line, "character": d.end_col }
             }
         })
     }
@@ -610,6 +684,53 @@ fn scan_defs(uri: &str, src: &str) -> Vec<DefLocation> {
         }
     }
     defs
+}
+
+fn scan_dynamics(uri: &str, src: &str) -> Vec<DynamicLocation> {
+    let masked = mask_strings_and_comments(src);
+    let mut out = Vec::new();
+    for (line_idx, (orig_line, line)) in src.lines().zip(masked.lines()).enumerate() {
+        let mut search_from = 0;
+        while let Some(pos) = line[search_from..].find('*') {
+            let abs = search_from + pos;
+            search_from = abs + 1;
+            let before = line[..abs].trim_end();
+            if !before.ends_with('(') {
+                continue;
+            }
+            let after_tok = &line[search_from..];
+            if !after_tok.starts_with(|c: char| c.is_whitespace()) {
+                continue;
+            }
+            let trimmed_ws = after_tok.len() - after_tok.trim_start().len();
+            let after_ws = &after_tok[trimmed_ws..];
+            if !after_ws.starts_with(':') || after_ws.starts_with(":-") {
+                continue;
+            }
+            let name_len = after_ws
+                .find(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '@'))
+                .unwrap_or(after_ws.len());
+            if name_len <= 1 {
+                continue;
+            }
+            let col = (search_from + trimmed_ws) as u32;
+            let end_col = col + name_len as u32;
+            // Only record binding sites `(* :name value)`, not 1-arg reads `(* :name)`.
+            let after_name = orig_line.get(end_col as usize..).unwrap_or("").trim_start();
+            if after_name.is_empty() || after_name.starts_with(')') || after_name.starts_with('@') {
+                continue;
+            }
+            let clean_name = after_ws[1..name_len].to_string();
+            out.push(DynamicLocation {
+                name: clean_name,
+                uri: uri.to_string(),
+                line: line_idx as u32,
+                col,
+                end_col,
+            });
+        }
+    }
+    out
 }
 
 /// Scan source spans `(start_line, start_col, end_line, end_col)` (0-based) for each
@@ -1007,6 +1128,32 @@ vec![1, 2]])
         assert_eq!(diags[0]["range"]["start"]["line"], 5);
         assert_eq!(diags[0]["range"]["start"]["character"], 0);
         assert_eq!(diags[0]["range"]["end"]["line"], 6);
+    }
+
+    #[test]
+    fn dynamic_slots_support_completion_hover_and_definition() {
+        let src = "\
+(* :dark-background-color (# 000000))
+(* :dark-foreground-color (# fabd2f))
+(* :foreground (* :dark-foreground-color))
+";
+        let mut state = Server::new();
+        let uri = "file:///tmp/dyn_test.seshao";
+        state.docs.insert(uri.to_string(), src.to_string());
+
+        let comp = state.completion(uri);
+        let items = comp["items"].as_array().unwrap();
+        assert!(items.iter().any(|it| it["label"] == ":dark-foreground-color"));
+        assert!(items.iter().any(|it| it["label"] == ":dark-background-color"));
+
+        let hover = state.hover(uri, 2, 22);
+        assert!(hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("(* :dark-foreground-color ...)"));
+
+        let def = state.definition(uri, 2, 22);
+        assert_eq!(def["range"]["start"]["line"], 1);
     }
 }
 
