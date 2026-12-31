@@ -59,8 +59,10 @@ pub struct Site {
     pub static_files: HashMap<String, StaticEntry>,
     /// Pre-computed directory listings (dotfiles hidden from listings).
     pub dirs: HashMap<String, Vec<(String, String, bool)>>,
-    /// Pre-rendered reverse-chronological Finger level pages (keyed by `""` / `"/"` / `"/sub"`).
+    /// Pre-rendered reverse-chronological Finger level pages (keyed by `""` / `"/sub"`).
     pub finger_levels: HashMap<String, String>,
+    /// Optional sanitized `/fonts/fonts.css` contents for inlining into HTML `<style>`.
+    pub inline_fonts_css: Option<String>,
     pub fingerprint: SiteFingerprint,
 }
 
@@ -314,12 +316,54 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         );
     }
 
-    // Build pre-rendered Finger level views for every indexed directory.
+    // Pre-extract `/fonts/fonts.css` for inlining directly into HTML `<style>`.
+    let inline_fonts_css = match static_files.get("/fonts/fonts.css") {
+        Some(StaticEntry::InMemory { bytes, .. }) if bytes.len() <= 64 * 1024 => {
+            std::str::from_utf8(bytes)
+                .ok()
+                .filter(|s| !s.to_ascii_lowercase().contains("</style"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        }
+        _ => None,
+    };
+
+    // Determine which directories have `.seshao` posts directly or in descendants so
+    // asset-only directories (like `fonts/`) are omitted from Finger `Nested levels:`.
+    let mut dirs_with_posts: HashSet<String> = HashSet::new();
+    for (dk, posts) in &dir_posts {
+        if !posts.is_empty() {
+            let mut cur = dk.as_str();
+            loop {
+                dirs_with_posts.insert(cur.to_string());
+                if cur.is_empty() {
+                    break;
+                }
+                cur = match cur.rsplit_once('/') {
+                    Some((parent, _)) => parent,
+                    None => "",
+                };
+            }
+        }
+    }
+
+    // Build pre-rendered Finger level views for root and directories containing `.seshao` posts.
     let mut finger_levels: HashMap<String, String> = HashMap::new();
     let all_dir_keys: Vec<String> = dirs.keys().cloned().collect();
     for dir_key in all_dir_keys {
+        if !dir_key.is_empty() && !dirs_with_posts.contains(&dir_key) {
+            continue;
+        }
         let mut posts = dir_posts.remove(&dir_key).unwrap_or_default();
-        let mut subdirs = dir_subdirs.remove(&dir_key).unwrap_or_default();
+        let mut subdirs: Vec<(String, String)> = dir_subdirs
+            .remove(&dir_key)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, href)| {
+                let child_key = Site::normalize_dir_key(href);
+                dirs_with_posts.contains(&child_key)
+            })
+            .collect();
         posts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         subdirs.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -329,7 +373,7 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         } else {
             dir_key.as_str()
         };
-        out.push_str(&format!("SESHAO Finger — {level_label} (newest first)\r\n"));
+        out.push_str(&format!("SESHAO Finger - {level_label} (newest first)\r\n"));
         out.push_str(&"=".repeat(70));
         out.push_str("\r\n\r\n");
 
@@ -362,7 +406,7 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
             out.push_str("No .seshao posts at this level.\r\n");
         }
 
-        finger_levels.insert(dir_key, out);
+        finger_levels.insert(dir_key, render::finger::sanitize_finger_ascii(&out));
     }
 
     Ok(Site {
@@ -370,6 +414,7 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         static_files,
         dirs,
         finger_levels,
+        inline_fonts_css,
         fingerprint,
     })
 }
@@ -619,6 +664,59 @@ mod tests {
         assert!(doc.get(Some("nonexistent")).is_none());
         // Finger level view is pre-rendered.
         assert!(site.finger_levels.get("").unwrap().contains("Hello"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn finger_omits_asset_only_dirs_and_inlines_fonts_css() {
+        let tmp = std::env::temp_dir().join(format!("seshao_finger_fonts_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("fonts")).unwrap();
+        fs::create_dir_all(tmp.join("posts")).unwrap();
+        fs::write(tmp.join("index.seshao"), "(text [Hi \u{2014} world])\n").unwrap();
+        fs::write(tmp.join("fonts/fonts.css"), "@font-face { font-family: \"Test\"; }\n").unwrap();
+        fs::write(tmp.join("posts/hello.seshao"), "(text [Post])\n").unwrap();
+
+        let cfg = Config {
+            content_root: tmp.canonicalize().unwrap(),
+            http_socket: None,
+            https_socket: None,
+            gopher_socket: None,
+            finger_socket: None,
+            spartan_socket: None,
+            gemini_socket: None,
+            telnet_socket: None,
+            ssh_socket: None,
+            https_cert: None,
+            https_key: None,
+            gemini_cert: None,
+            gemini_key: None,
+            ssh_host_key: None,
+            acme_webroot: None,
+            site_title: "Test".to_string(),
+            site_author: None,
+            public_host: None,
+            seshao_prefix: "/s".to_string(),
+            max_connections: 100,
+            max_http_connections: 100,
+            max_other_connections: 100,
+            max_ssh_connections: 100,
+            custom_logic: CustomLogicConfig::default(),
+        };
+
+        let site = build_site(&cfg, "finger://walkercwhite.com").unwrap();
+        let root_finger = site.finger_levels.get("").unwrap();
+        assert!(root_finger.is_ascii(), "finger output must be ASCII: {root_finger}");
+        assert!(root_finger.contains("Hi -- world"));
+        assert!(root_finger.contains("posts/ -> finger://walkercwhite.com/posts/"));
+        assert!(!root_finger.contains("fonts/"));
+        assert!(!site.finger_levels.contains_key("/fonts"));
+        assert!(site.finger_levels.contains_key("/posts"));
+        assert_eq!(
+            site.inline_fonts_css.as_deref(),
+            Some("@font-face { font-family: \"Test\"; }")
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

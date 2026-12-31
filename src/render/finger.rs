@@ -1,7 +1,7 @@
 use crate::ast::{Document, Node, TableRow};
 use crate::config::Config;
 use crate::render::{
-    fit_table_widths, plain_text_of, rewrite_seshao_ref, wrap_cell_lines, wrap_lines,
+    fit_table_widths, has_uri_scheme, plain_text_of, rewrite_seshao_ref, wrap_cell_lines, wrap_lines,
 };
 
 const MAX_WIDTH: usize = 70;
@@ -31,7 +31,7 @@ fn wrap_marker(marker: char, text: &str) -> String {
 }
 
 fn absolutize_uri(base_url: &str, protocol: &str, uri: &str, item_type: Option<char>) -> String {
-    if uri.contains("://") || uri.starts_with("mailto:") || uri.starts_with('#') {
+    if has_uri_scheme(uri) || uri.starts_with('#') {
         return uri.to_string();
     }
     let base = base_url.trim_end_matches('/');
@@ -559,30 +559,92 @@ pub fn render_document(doc: &Document, cfg: &Config, protocol: &str, base_url: &
         }
     }
 
-    strip_control_chars(&ctx.out)
+    if protocol == "finger" {
+        sanitize_finger_ascii(&ctx.out)
+    } else {
+        strip_control_chars(&ctx.out)
+    }
 }
 
-/// Strip ANSI CSI escape sequences and C0/DEL control chars (preserving \t, \n, \r).
-fn strip_control_chars(s: &str) -> String {
+/// Strip ANSI CSI/OSC escape sequences and C0/DEL/C1 control chars (preserving \t, \n, \r).
+pub fn strip_control_chars(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for seq_c in chars.by_ref() {
-                    if ('@'..='~').contains(&seq_c) {
-                        break;
+            match chars.peek() {
+                Some(&'[') => {
+                    chars.next();
+                    for seq_c in chars.by_ref() {
+                        if ('@'..='~').contains(&seq_c) {
+                            break;
+                        }
                     }
                 }
+                Some(&']') => {
+                    chars.next();
+                    let mut saw_esc = false;
+                    for seq_c in chars.by_ref() {
+                        if seq_c == '\x07' || seq_c == '\u{009c}' || (saw_esc && seq_c == '\\') {
+                            break;
+                        }
+                        saw_esc = seq_c == '\x1b';
+                    }
+                }
+                _ => {}
             }
             continue;
         }
         let cp = c as u32;
-        if cp <= 0x08 || cp == 0x0B || cp == 0x0C || (0x0E..=0x1F).contains(&cp) || cp == 0x7F {
+        if cp <= 0x08
+            || cp == 0x0B
+            || cp == 0x0C
+            || (0x0E..=0x1F).contains(&cp)
+            || (0x7F..=0x9F).contains(&cp)
+        {
             continue;
         }
         out.push(c);
+    }
+    out
+}
+
+/// Sanitize text for RFC 1288 Finger (strict 7-bit printable ASCII plus \t, \r, \n) so classic
+/// `finger` clients never display `M-` / `^` escape artifacts for UTF-8 punctuation.
+pub fn sanitize_finger_ascii(s: &str) -> String {
+    let clean = strip_control_chars(s);
+    let mut out = String::with_capacity(clean.len());
+    for c in clean.chars() {
+        if c.is_ascii() {
+            out.push(c);
+            continue;
+        }
+        match c {
+            '\u{00A0}' | '\u{2002}' | '\u{2003}' | '\u{2009}' => out.push(' '),
+            '\u{2014}' => out.push_str("--"),
+            '\u{2013}' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2212}' => out.push('-'),
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{2032}' => out.push('\''),
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{2033}' => out.push('"'),
+            '\u{2026}' => out.push_str("..."),
+            '\u{00B7}' | '\u{2027}' => out.push('-'),
+            '\u{2022}' => out.push('*'),
+            '\u{2192}' => out.push_str("->"),
+            '\u{2190}' => out.push_str("<-"),
+            '\u{2194}' => out.push_str("<->"),
+            '\u{21D2}' => out.push_str("=>"),
+            '\u{00D7}' => out.push('x'),
+            '\u{00F7}' => out.push('/'),
+            '\u{00B1}' => out.push_str("+/-"),
+            '\u{00A9}' => out.push_str("(c)"),
+            '\u{00AE}' => out.push_str("(R)"),
+            '\u{2122}' => out.push_str("(TM)"),
+            '\u{00B0}' => out.push_str("deg"),
+            '\u{00BD}' => out.push_str("1/2"),
+            '\u{00BC}' => out.push_str("1/4"),
+            '\u{00BE}' => out.push_str("3/4"),
+            '\u{21A9}' => out.push_str("<-"),
+            _ => out.push('?'),
+        }
     }
     out
 }
@@ -600,9 +662,17 @@ mod tests {
     #[test]
     fn strip_control_chars_removes_ansi_and_c0() {
         assert_eq!(
-            strip_control_chars("hi\x1b[31mred\x1b[0m\x00\x07\x7f\t\r\n"),
+            strip_control_chars("hi\x1b[31mred\x1b[0m\x1b]0;title\x07\x00\x07\x7f\u{0085}\t\r\n"),
             "hired\t\r\n"
         );
+    }
+
+    #[test]
+    fn sanitize_finger_ascii_transliterates_punctuation_and_strips_controls() {
+        let input = "Walker White \u{2014} \u{201C}hi\u{201D} \u{00B7} 2026\u{2026}\x1b[31m!\x1b[0m\u{00A0}ok\t\r\n";
+        let out = sanitize_finger_ascii(input);
+        assert_eq!(out, "Walker White -- \"hi\" - 2026...! ok\t\r\n");
+        assert!(out.is_ascii());
     }
 
     #[test]
@@ -623,6 +693,15 @@ mod tests {
                 Some('0')
             ),
             "https://example.com/"
+        );
+        assert_eq!(
+            absolutize_uri(
+                "finger://127.0.0.1:7979",
+                "finger",
+                "xmpp:walker@walkercwhite.com?message",
+                Some('0')
+            ),
+            "xmpp:walker@walkercwhite.com?message"
         );
     }
 }

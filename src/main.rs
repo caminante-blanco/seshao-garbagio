@@ -24,6 +24,8 @@ const MAX_REQUEST_LINE_BYTES: usize = 2048;
 const MAX_HTTP_HEADERS: usize = 32;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_HTTP_REQUESTS_PER_CONN: usize = 100;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const INTERACTIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -580,6 +582,7 @@ fn render_with_format(
     port: u16,
     self_selector: &str,
     base_url: &str,
+    inline_fonts_css: Option<&str>,
 ) -> (&'static str, Vec<u8>) {
     let effective = match format {
         SeshaoFormat::Native => match native_protocol {
@@ -594,7 +597,7 @@ fn render_with_format(
     match effective {
         SeshaoFormat::Html => (
             "text/html; charset=utf-8",
-            render::html::render_document(doc, cfg).into_bytes(),
+            render::html::render_document_with_css(doc, cfg, inline_fonts_css).into_bytes(),
         ),
         SeshaoFormat::Txt => {
             let mut text = render::finger::render_document(doc, cfg, native_protocol, base_url);
@@ -729,6 +732,30 @@ pub(crate) fn sanitize_log(s: &str, max_len: usize) -> String {
     out
 }
 
+fn cache_control_for(content_type: &str) -> &'static str {
+    if content_type.starts_with("font/") {
+        "Cache-Control: public, max-age=31536000, immutable\r\n"
+    } else if content_type.starts_with("text/css")
+        || content_type.starts_with("text/javascript")
+        || content_type.starts_with("image/")
+    {
+        "Cache-Control: public, max-age=86400\r\n"
+    } else {
+        ""
+    }
+}
+
+fn connection_hdr(keep_alive: bool) -> String {
+    if keep_alive {
+        format!(
+            "Connection: keep-alive\r\nKeep-Alive: timeout={}, max={MAX_HTTP_REQUESTS_PER_CONN}\r\n",
+            HTTP_KEEP_ALIVE_TIMEOUT.as_secs()
+        )
+    } else {
+        "Connection: close\r\n".to_string()
+    }
+}
+
 async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     cfg: Arc<Config>,
@@ -741,212 +768,349 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> std::io::Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut buf = BufReader::new(reader);
-    let request_line = match read_line_limited(&mut buf, MAX_REQUEST_LINE_BYTES).await {
-        Ok(Some(l)) => l,
-        Ok(None) => return Ok(()),
-        Err(LineReadError::TooLong) => {
-            let body = render::html::render_error(414, "URI Too Long");
-            return write_http(&mut writer, 414, "URI Too Long", "text/html; charset=utf-8", body.as_bytes(), false).await;
-        }
-        Err(_) => return Ok(()),
-    };
 
-    // Drain bounded headers under a single overall deadline (prevents slowloris).
-    // Capture Host header so `www.<domain>` redirects natively to `<domain>`.
-    let mut total_header_bytes = 0usize;
-    let mut header_count = 0usize;
-    let mut req_host: Option<String> = None;
-    let mut logged_headers = serde_json::Map::new();
-    let mut logged_hdr_bytes = 0usize;
-    let hdr_deadline = tokio::time::Instant::now() + READ_TIMEOUT;
-    loop {
-        let hdr_res = match tokio::time::timeout_at(
-            hdr_deadline,
-            read_line_limited(&mut buf, MAX_HTTP_HEADER_BYTES),
+    for req_idx in 0..MAX_HTTP_REQUESTS_PER_CONN {
+        let line_timeout = if req_idx == 0 {
+            READ_TIMEOUT
+        } else {
+            HTTP_KEEP_ALIVE_TIMEOUT
+        };
+        let request_line = match tokio::time::timeout(
+            line_timeout,
+            read_line_limited(&mut buf, MAX_REQUEST_LINE_BYTES),
         )
         .await
         {
-            Ok(r) => r,
-            Err(_) => return Ok(()),
-        };
-        match hdr_res {
-            Ok(Some(h)) => {
-                if h == "\r\n" || h == "\n" {
-                    break;
-                }
-                total_header_bytes += h.len();
-                header_count += 1;
-                if header_count > MAX_HTTP_HEADERS || total_header_bytes > MAX_HTTP_HEADER_BYTES {
-                    let body = render::html::render_error(431, "Request Header Fields Too Large");
-                    return write_http(&mut writer, 431, "Request Header Fields Too Large", "text/html; charset=utf-8", body.as_bytes(), false).await;
-                }
-                if let Some((k, v)) = h.split_once(':') {
-                    let key = k.trim();
-                    let val = v.trim();
-                    if req_host.is_none() && key.eq_ignore_ascii_case("host") {
-                        req_host = Some(val.to_ascii_lowercase());
-                    }
-                    if logged_hdr_bytes < 2048 {
-                        let clean_k = sanitize_hdr_val(key, 64);
-                        let clean_v = if key.eq_ignore_ascii_case("authorization")
-                            || key.eq_ignore_ascii_case("proxy-authorization")
-                            || key.eq_ignore_ascii_case("cookie")
-                        {
-                            "[redacted]".to_string()
-                        } else {
-                            sanitize_hdr_val(val, 512)
-                        };
-                        logged_hdr_bytes += clean_k.len() + clean_v.len();
-                        logged_headers.insert(clean_k, serde_json::Value::String(clean_v));
-                    }
-                }
+            Ok(Ok(Some(l))) => l,
+            Ok(Ok(None)) | Err(_) => return Ok(()),
+            Ok(Err(LineReadError::TooLong)) => {
+                let body = render::html::render_error(414, "URI Too Long");
+                return write_http(
+                    &mut writer,
+                    414,
+                    "URI Too Long",
+                    "text/html; charset=utf-8",
+                    body.as_bytes(),
+                    false,
+                    false,
+                )
+                .await;
             }
-            _ => return Ok(()),
-        }
-    }
+            Ok(Err(_)) => return Ok(()),
+        };
 
-    let headers_json = serde_json::Value::Object(logged_headers).to_string();
-    println!(
-        "proto={scheme} ip={peer_ip} req=\"{}\" headers={headers_json}",
-        sanitize_log(request_line.trim(), MAX_LOG_LEN)
-    );
-
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        let body = render::html::render_error(400, "Bad Request");
-        return write_http(&mut writer, 400, "Bad Request", "text/html; charset=utf-8", body.as_bytes(), false).await;
-    }
-    let method = parts[0];
-    if method != "GET" && method != "HEAD" {
-        let body = render::html::render_error(405, "Method Not Allowed");
-        return write_http(&mut writer, 405, "Method Not Allowed", "text/html; charset=utf-8", body.as_bytes(), false).await;
-    }
-    let is_head = method == "HEAD";
-    let req_path = parts[1];
-
-    // Optional ACME HTTP-01 challenge responder (served before www redirect, strict token filter).
-    if scheme == "http" {
-        if let Some(webroot) = cfg.acme_webroot.as_deref() {
-            if let Some(raw_token) = req_path.strip_prefix("/.well-known/acme-challenge/") {
-                let token = raw_token.split('?').next().unwrap_or(raw_token);
-                let valid = !token.is_empty()
-                    && token.len() <= 128
-                    && token
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-                if valid {
-                    let challenge_path = webroot
-                        .join(".well-known")
-                        .join("acme-challenge")
-                        .join(token);
-                    let meta_ok = matches!(
-                        tokio::fs::metadata(&challenge_path).await,
-                        Ok(m) if m.is_file() && m.len() <= 16 * 1024
-                    );
-                    if !meta_ok {
-                        let body = render::html::render_error(404, "Not Found");
+        // Drain bounded headers under a single overall deadline (prevents slowloris).
+        // Capture Host header so `www.<domain>` redirects natively to `<domain>`.
+        let mut total_header_bytes = 0usize;
+        let mut header_count = 0usize;
+        let mut req_host: Option<String> = None;
+        let mut conn_close = false;
+        let mut conn_keep_alive = false;
+        let mut logged_headers = serde_json::Map::new();
+        let mut logged_hdr_bytes = 0usize;
+        let hdr_deadline = tokio::time::Instant::now() + READ_TIMEOUT;
+        loop {
+            let hdr_res = match tokio::time::timeout_at(
+                hdr_deadline,
+                read_line_limited(&mut buf, MAX_HTTP_HEADER_BYTES),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => return Ok(()),
+            };
+            match hdr_res {
+                Ok(Some(h)) => {
+                    if h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    total_header_bytes += h.len();
+                    header_count += 1;
+                    if header_count > MAX_HTTP_HEADERS || total_header_bytes > MAX_HTTP_HEADER_BYTES
+                    {
+                        let body =
+                            render::html::render_error(431, "Request Header Fields Too Large");
                         return write_http(
                             &mut writer,
-                            404,
-                            "Not Found",
+                            431,
+                            "Request Header Fields Too Large",
                             "text/html; charset=utf-8",
                             body.as_bytes(),
-                            is_head,
+                            false,
+                            false,
                         )
                         .await;
                     }
-                    match tokio::fs::read(&challenge_path).await {
-                        Ok(bytes) if bytes.len() <= 16 * 1024 => {
-                            return write_http(
-                                &mut writer,
-                                200,
-                                "OK",
-                                "text/plain; charset=utf-8",
-                                &bytes,
-                                is_head,
-                            )
-                            .await;
+                    if let Some((k, v)) = h.split_once(':') {
+                        let key = k.trim();
+                        let val = v.trim();
+                        if req_host.is_none() && key.eq_ignore_ascii_case("host") {
+                            req_host = Some(val.to_ascii_lowercase());
+                        } else if key.eq_ignore_ascii_case("connection") {
+                            for tok in val.split(',') {
+                                let t = tok.trim();
+                                if t.eq_ignore_ascii_case("close") {
+                                    conn_close = true;
+                                } else if t.eq_ignore_ascii_case("keep-alive") {
+                                    conn_keep_alive = true;
+                                }
+                            }
                         }
-                        _ => {
+                        if logged_hdr_bytes < 2048 {
+                            let clean_k = sanitize_hdr_val(key, 64);
+                            let clean_v = if key.eq_ignore_ascii_case("authorization")
+                                || key.eq_ignore_ascii_case("proxy-authorization")
+                                || key.eq_ignore_ascii_case("cookie")
+                            {
+                                "[redacted]".to_string()
+                            } else {
+                                sanitize_hdr_val(val, 512)
+                            };
+                            logged_hdr_bytes += clean_k.len() + clean_v.len();
+                            logged_headers.insert(clean_k, serde_json::Value::String(clean_v));
+                        }
+                    }
+                }
+                _ => return Ok(()),
+            }
+        }
+
+        let headers_json = serde_json::Value::Object(logged_headers).to_string();
+        println!(
+            "proto={scheme} ip={peer_ip} req=\"{}\" headers={headers_json}",
+            sanitize_log(request_line.trim(), MAX_LOG_LEN)
+        );
+
+        let parts: Vec<&str> = request_line.split_whitespace().collect();
+        if parts.len() < 2 {
+            let body = render::html::render_error(400, "Bad Request");
+            return write_http(
+                &mut writer,
+                400,
+                "Bad Request",
+                "text/html; charset=utf-8",
+                body.as_bytes(),
+                false,
+                false,
+            )
+            .await;
+        }
+        let method = parts[0];
+        if method != "GET" && method != "HEAD" {
+            let body = render::html::render_error(405, "Method Not Allowed");
+            return write_http(
+                &mut writer,
+                405,
+                "Method Not Allowed",
+                "text/html; charset=utf-8",
+                body.as_bytes(),
+                false,
+                false,
+            )
+            .await;
+        }
+        let is_head = method == "HEAD";
+        let req_path = parts[1];
+        let http_version = parts.get(2).copied().unwrap_or("HTTP/1.0");
+        let keep_alive = (req_idx + 1 < MAX_HTTP_REQUESTS_PER_CONN)
+            && if http_version.eq_ignore_ascii_case("HTTP/1.1") {
+                !conn_close
+            } else {
+                conn_keep_alive && !conn_close
+            };
+
+        // Optional ACME HTTP-01 challenge responder (served before www redirect, strict token filter).
+        if scheme == "http" {
+            if let Some(webroot) = cfg.acme_webroot.as_deref() {
+                if let Some(raw_token) = req_path.strip_prefix("/.well-known/acme-challenge/") {
+                    let token = raw_token.split('?').next().unwrap_or(raw_token);
+                    let valid = !token.is_empty()
+                        && token.len() <= 128
+                        && token
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                    if valid {
+                        let challenge_path = webroot
+                            .join(".well-known")
+                            .join("acme-challenge")
+                            .join(token);
+                        let meta_ok = matches!(
+                            tokio::fs::metadata(&challenge_path).await,
+                            Ok(m) if m.is_file() && m.len() <= 16 * 1024
+                        );
+                        if !meta_ok {
                             let body = render::html::render_error(404, "Not Found");
-                            return write_http(
+                            write_http(
                                 &mut writer,
                                 404,
                                 "Not Found",
                                 "text/html; charset=utf-8",
                                 body.as_bytes(),
                                 is_head,
+                                keep_alive,
                             )
-                            .await;
+                            .await?;
+                            if keep_alive {
+                                continue;
+                            }
+                            return Ok(());
                         }
+                        match tokio::fs::read(&challenge_path).await {
+                            Ok(bytes) if bytes.len() <= 16 * 1024 => {
+                                write_http(
+                                    &mut writer,
+                                    200,
+                                    "OK",
+                                    "text/plain; charset=utf-8",
+                                    &bytes,
+                                    is_head,
+                                    keep_alive,
+                                )
+                                .await?;
+                            }
+                            _ => {
+                                let body = render::html::render_error(404, "Not Found");
+                                write_http(
+                                    &mut writer,
+                                    404,
+                                    "Not Found",
+                                    "text/html; charset=utf-8",
+                                    body.as_bytes(),
+                                    is_head,
+                                    keep_alive,
+                                )
+                                .await?;
+                            }
+                        }
+                        if keep_alive {
+                            continue;
+                        }
+                        return Ok(());
                     }
                 }
             }
         }
-    }
 
-    // Native 301 redirect: www.<configured-host> -> <configured-host> (no open redirect).
-    if let Some(h) = req_host.as_deref() {
-        let bare = h.split(':').next().unwrap_or(h);
-        if let Some(target_host) = bare.strip_prefix("www.") {
-            if !target_host.is_empty()
-                && req_path.starts_with('/')
-                && target_host.eq_ignore_ascii_case(host)
-            {
-                let loc = format!("{base_url}{req_path}");
-                let resp = format!(
-                    "HTTP/1.1 301 Moved Permanently\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        // Native 301 redirect: www.<configured-host> -> <configured-host> (no open redirect).
+        if let Some(h) = req_host.as_deref() {
+            let bare = h.split(':').next().unwrap_or(h);
+            if let Some(target_host) = bare.strip_prefix("www.") {
+                if !target_host.is_empty()
+                    && req_path.starts_with('/')
+                    && target_host.eq_ignore_ascii_case(host)
+                {
+                    let loc = format!("{base_url}{req_path}");
+                    let resp = format!(
+                        "HTTP/1.1 301 Moved Permanently\r\nLocation: {loc}\r\nContent-Length: 0\r\n{}\r\n",
+                        connection_hdr(keep_alive)
+                    );
+                    write_all_timed(&mut writer, resp.as_bytes()).await?;
+                    if keep_alive {
+                        continue;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        let with_wrapper = extract_with_param(req_path);
+        let site = current_site(&site_handle);
+
+        match resolve_target(&cfg, &site, req_path, with_wrapper.as_deref()) {
+            ResolvedTarget::Doc { doc, format } => {
+                let (ct, body) = render_with_format(
+                    &cfg,
+                    &doc,
+                    format,
+                    scheme,
+                    host,
+                    port,
+                    req_path,
+                    base_url,
+                    site.inline_fonts_css.as_deref(),
                 );
-                return write_all_timed(&mut writer, resp.as_bytes()).await;
+                write_http(&mut writer, 200, "OK", ct, &body, is_head, keep_alive).await?;
             }
-        }
-    }
-    let with_wrapper = extract_with_param(req_path);
-    let site = current_site(&site_handle);
-
-    match resolve_target(&cfg, &site, req_path, with_wrapper.as_deref()) {
-        ResolvedTarget::Doc { doc, format } => {
-            let (ct, body) = render_with_format(&cfg, &doc, format, scheme, host, port, req_path, base_url);
-            write_http(&mut writer, 200, "OK", ct, &body, is_head).await
-        }
-        ResolvedTarget::UnknownWrapper => {
-            let body = render::html::render_error(404, "Not Found");
-            write_http(&mut writer, 404, "Not Found", "text/html; charset=utf-8", body.as_bytes(), is_head).await
-        }
-        ResolvedTarget::Dir { key, entries } => {
-            let title = format!("Index of {key}");
-            let html = render::html::render_directory(&cfg, &title, &entries);
-            write_http(&mut writer, 200, "OK", "text/html; charset=utf-8", html.as_bytes(), is_head).await
-        }
-        ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes }) => {
-            write_http(&mut writer, 200, "OK", mime, &bytes, is_head).await
-        }
-        ResolvedTarget::Static(StaticEntry::OnDisk { mime, path, .. }) => {
-            let Ok(file) = tokio::fs::File::open(&path).await else {
+            ResolvedTarget::UnknownWrapper => {
                 let body = render::html::render_error(404, "Not Found");
-                return write_http(&mut writer, 404, "Not Found", "text/html; charset=utf-8", body.as_bytes(), is_head).await;
-            };
-            let len = file.metadata().await?.len();
-            let cache_hdr = if mime.starts_with("font/") {
-                "Cache-Control: public, max-age=31536000, immutable\r\n"
-            } else {
-                ""
-            };
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\n{cache_hdr}X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
-            );
-            write_all_timed(&mut writer, head.as_bytes()).await?;
-            if is_head {
-                Ok(())
-            } else {
-                stream_open_file_timed(&mut writer, file).await
+                write_http(
+                    &mut writer,
+                    404,
+                    "Not Found",
+                    "text/html; charset=utf-8",
+                    body.as_bytes(),
+                    is_head,
+                    keep_alive,
+                )
+                .await?;
+            }
+            ResolvedTarget::Dir { key, entries } => {
+                let title = format!("Index of {key}");
+                let html = render::html::render_directory(&cfg, &title, &entries);
+                write_http(
+                    &mut writer,
+                    200,
+                    "OK",
+                    "text/html; charset=utf-8",
+                    html.as_bytes(),
+                    is_head,
+                    keep_alive,
+                )
+                .await?;
+            }
+            ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes }) => {
+                write_http(&mut writer, 200, "OK", mime, &bytes, is_head, keep_alive).await?;
+            }
+            ResolvedTarget::Static(StaticEntry::OnDisk { mime, path, .. }) => {
+                let Ok(file) = tokio::fs::File::open(&path).await else {
+                    let body = render::html::render_error(404, "Not Found");
+                    write_http(
+                        &mut writer,
+                        404,
+                        "Not Found",
+                        "text/html; charset=utf-8",
+                        body.as_bytes(),
+                        is_head,
+                        keep_alive,
+                    )
+                    .await?;
+                    if keep_alive {
+                        continue;
+                    }
+                    return Ok(());
+                };
+                let len = file.metadata().await?.len();
+                let cache_hdr = cache_control_for(mime);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\n{cache_hdr}X-Content-Type-Options: nosniff\r\n{}\r\n",
+                    connection_hdr(keep_alive)
+                );
+                write_all_timed(&mut writer, head.as_bytes()).await?;
+                if !is_head {
+                    stream_open_file_timed(&mut writer, file).await?;
+                }
+            }
+            ResolvedTarget::NotFound => {
+                let body = render::html::render_error(404, "Not Found");
+                write_http(
+                    &mut writer,
+                    404,
+                    "Not Found",
+                    "text/html; charset=utf-8",
+                    body.as_bytes(),
+                    is_head,
+                    keep_alive,
+                )
+                .await?;
             }
         }
-        ResolvedTarget::NotFound => {
-            let body = render::html::render_error(404, "Not Found");
-            write_http(&mut writer, 404, "Not Found", "text/html; charset=utf-8", body.as_bytes(), is_head).await
+
+        if !keep_alive {
+            return Ok(());
         }
     }
+
+    Ok(())
 }
 
 async fn write_http<W: AsyncWrite + Unpin>(
@@ -956,15 +1120,13 @@ async fn write_http<W: AsyncWrite + Unpin>(
     content_type: &str,
     body: &[u8],
     is_head: bool,
+    keep_alive: bool,
 ) -> std::io::Result<()> {
-    let cache_hdr = if content_type.starts_with("font/") {
-        "Cache-Control: public, max-age=31536000, immutable\r\n"
-    } else {
-        ""
-    };
+    let cache_hdr = cache_control_for(content_type);
     let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{cache_hdr}X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{cache_hdr}X-Content-Type-Options: nosniff\r\n{}\r\n",
+        body.len(),
+        connection_hdr(keep_alive)
     );
     write_all_timed(writer, head.as_bytes()).await?;
     if !is_head {
@@ -1045,7 +1207,7 @@ async fn handle_gopher(
                 format
             };
             let body =
-                render_with_format(&cfg, &doc, eff, "gopher", &host, port, selector, &base_url).1;
+                render_with_format(&cfg, &doc, eff, "gopher", &host, port, selector, &base_url, None).1;
             write_all_timed(&mut writer, &body).await
         }
         ResolvedTarget::Dir { entries, .. } => {
@@ -1159,8 +1321,18 @@ async fn handle_finger(
 
     match resolve_target(&cfg, &site, &target_path, with_wrapper.as_deref()) {
         ResolvedTarget::Doc { doc, format } => {
-            let body =
-                render_with_format(&cfg, &doc, format, "finger", &host, port, &target_path, &base_url).1;
+            let body = render_with_format(
+                &cfg,
+                &doc,
+                format,
+                "finger",
+                &host,
+                port,
+                &target_path,
+                &base_url,
+                None,
+            )
+            .1;
             write_all_timed(&mut writer, &body).await
         }
         ResolvedTarget::Dir { .. } => {
@@ -1174,7 +1346,8 @@ async fn handle_finger(
             let text = String::from_utf8_lossy(&bytes)
                 .replace("\r\n", "\n")
                 .replace('\n', "\r\n");
-            write_all_timed(&mut writer, text.as_bytes()).await
+            let safe = render::finger::sanitize_finger_ascii(&text);
+            write_all_timed(&mut writer, safe.as_bytes()).await
         }
         ResolvedTarget::Static(StaticEntry::OnDisk { path, .. }) => {
             stream_file_timed(&mut writer, &path).await
@@ -1259,8 +1432,17 @@ async fn handle_spartan(
 
     match resolve_target(&cfg, &site, req_path, with_wrapper.as_deref()) {
         ResolvedTarget::Doc { doc, format } => {
-            let (ct, body) =
-                render_with_format(&cfg, &doc, format, "spartan", &host, port, req_path, &base_url);
+            let (ct, body) = render_with_format(
+                &cfg,
+                &doc,
+                format,
+                "spartan",
+                &host,
+                port,
+                req_path,
+                &base_url,
+                None,
+            );
             write_all_timed(&mut writer, format!("2 {ct}\r\n").as_bytes()).await?;
             write_all_timed(&mut writer, &body).await
         }
@@ -1382,8 +1564,17 @@ async fn handle_gemini(
 
     match resolve_target(&cfg, &site, req_path, with_wrapper.as_deref()) {
         ResolvedTarget::Doc { doc, format } => {
-            let (ct, body) =
-                render_with_format(&cfg, &doc, format, "gemini", &host, port, req_path, &base_url);
+            let (ct, body) = render_with_format(
+                &cfg,
+                &doc,
+                format,
+                "gemini",
+                &host,
+                port,
+                req_path,
+                &base_url,
+                None,
+            );
             write_all_timed(&mut writer, format!("20 {ct}\r\n").as_bytes()).await?;
             write_all_timed(&mut writer, &body).await
         }
@@ -1828,4 +2019,108 @@ async fn handle_telnet(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_control_sets_expected_headers() {
+        assert_eq!(
+            cache_control_for("font/woff2"),
+            "Cache-Control: public, max-age=31536000, immutable\r\n"
+        );
+        assert_eq!(
+            cache_control_for("text/css; charset=utf-8"),
+            "Cache-Control: public, max-age=86400\r\n"
+        );
+        assert_eq!(
+            cache_control_for("image/svg+xml"),
+            "Cache-Control: public, max-age=86400\r\n"
+        );
+        assert_eq!(cache_control_for("text/html; charset=utf-8"), "");
+    }
+
+    #[tokio::test]
+    async fn http_keep_alive_serves_multiple_requests_and_honors_close() {
+        let tmp = std::env::temp_dir().join(format!("seshao_http_ka_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("fonts")).unwrap();
+        fs::write(tmp.join("index.seshao"), "(text [Hello])\n").unwrap();
+        fs::write(
+            tmp.join("fonts/fonts.css"),
+            "@font-face { font-family: \"Test\"; }\n",
+        )
+        .unwrap();
+
+        let cfg = Arc::new(Config {
+            content_root: tmp.canonicalize().unwrap(),
+            http_socket: None,
+            https_socket: None,
+            gopher_socket: None,
+            finger_socket: None,
+            spartan_socket: None,
+            gemini_socket: None,
+            telnet_socket: None,
+            ssh_socket: None,
+            https_cert: None,
+            https_key: None,
+            gemini_cert: None,
+            gemini_key: None,
+            ssh_host_key: None,
+            acme_webroot: None,
+            site_title: "Test".to_string(),
+            site_author: None,
+            public_host: Some("walkercwhite.com".to_string()),
+            seshao_prefix: "/s".to_string(),
+            max_connections: 100,
+            max_http_connections: 100,
+            max_other_connections: 100,
+            max_ssh_connections: 100,
+            custom_logic: seshao_garbagio::config::CustomLogicConfig::default(),
+        });
+        let site = Arc::new(build_site(&cfg, "finger://walkercwhite.com").unwrap());
+        let sh: SiteHandle = Arc::new(RwLock::new(site));
+
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let peer_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let task = tokio::spawn(handle_http_stream(
+            server,
+            Arc::clone(&cfg),
+            Arc::clone(&sh),
+            "http",
+            "walkercwhite.com",
+            80,
+            "http://walkercwhite.com",
+            peer_ip,
+        ));
+
+        // First request: HTTP/1.1 default keep-alive; fonts.css should be inlined.
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: walkercwhite.com\r\n\r\n")
+            .await
+            .unwrap();
+        // Second request on same connection: static CSS with Cache-Control and explicit close.
+        client
+            .write_all(
+                b"GET /fonts/fonts.css HTTP/1.1\r\nHost: walkercwhite.com\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        task.await.unwrap().unwrap();
+
+        let text = String::from_utf8(resp).unwrap();
+        assert!(text.contains("Connection: keep-alive\r\n"), "resp: {text}");
+        assert!(text.contains("@font-face { font-family: \"Test\"; }"));
+        assert!(!text.contains(r#"<link rel="stylesheet" href="/fonts/fonts.css">"#));
+        assert!(text.contains("Cache-Control: public, max-age=86400\r\n"));
+        assert!(text.contains("Connection: close\r\n"));
+        assert_eq!(text.matches("HTTP/1.1 200 OK").count(), 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
