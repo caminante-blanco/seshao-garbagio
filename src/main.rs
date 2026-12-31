@@ -1472,7 +1472,7 @@ pub fn render_ansi_route(
                 } else {
                     render::rewrite_dir_seshao(&cfg.seshao_prefix, &href)
                 };
-                s.push_str(&format!("  \x1b[2m[{n}]\x1b[0m {name} ({target})\r\n"));
+                s.push_str(&format!("  [{n}] {name} ({target})\r\n"));
                 links.push((n, target, true));
             }
             (s, links, None, None)
@@ -1553,7 +1553,7 @@ async fn render_telnet_frame<W: AsyncWrite + Unpin>(
     }
     let max_n = links.len();
     frame.push_str(&format!(
-        "\r\n{fg}\x1b[2m[{current}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m{fg}\r\n> "
+        "\r\n{fg}[{current}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m{fg}\r\n> "
     ));
     write_all_timed(writer, frame.as_bytes()).await?;
     Ok(links)

@@ -75,7 +75,7 @@ impl SeshaoSshHandler {
             frame.push_str(&format!("\r\n\x1b[33m{msg}\x1b[0m\r\n"));
         }
         frame.push_str(&format!(
-            "\r\n{fg}\x1b[2m[{}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m{fg}\r\n> ",
+            "\r\n{fg}[{}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m{fg}\r\n> ",
             state.current
         ));
         session.data(channel, frame.into_bytes())?;

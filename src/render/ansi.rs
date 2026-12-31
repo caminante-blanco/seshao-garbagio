@@ -198,7 +198,7 @@ impl<'a> AnsiCtx<'a> {
                 } else {
                     uri
                 };
-                let pfx = format!("  {base}\x1b[2m[{n}]{base} ");
+                let pfx = format!("  {base}[{n}]{base} ");
                 let cont = " ".repeat(visible_len(&pfx));
                 for (li, line) in wrap_lines(
                     &format!("{label}: {display_uri}"),
@@ -347,7 +347,7 @@ impl<'a> AnsiCtx<'a> {
                     }
                     self.sgr_stack.pop();
                     self.apply_sgr(buf);
-                    buf.push_str(&format!("\x1b[2m[{n}]\x1b[22m"));
+                    buf.push_str(&format!("[{n}]"));
                 }
                 Node::Image { uri, alt, inline } => {
                     let label = if alt.is_empty() {
@@ -361,12 +361,12 @@ impl<'a> AnsiCtx<'a> {
                         (uri.clone(), true)
                     };
                     let n = self.add_ref(target, label.clone(), is_internal, *inline);
-                    buf.push_str(&format!("\x1b[3m[{label}]\x1b[23m\x1b[2m[{n}]\x1b[22m"));
+                    buf.push_str(&format!("\x1b[3m[{label}]\x1b[23m[{n}]"));
                 }
                 Node::Note(ns) => {
                     let n = self.notes.len() + 1;
                     self.notes.push(plain_text_of(ns));
-                    buf.push_str(&format!("\x1b[2m[^{n}]\x1b[22m"));
+                    buf.push_str(&format!("[^{n}]"));
                 }
                 Node::LiteralBlock { content, .. } => buf.push_str(content),
                 Node::Heading { children: ns, .. }
@@ -394,11 +394,11 @@ impl<'a> AnsiCtx<'a> {
         let total = inner + 2;
 
         let top = if label.is_empty() {
-            format!("  {base}\x1b[2m╭{}╮{base}", "─".repeat(total))
+            format!("  {base}╭{}╮{base}", "─".repeat(total))
         } else {
             let dashes = total.saturating_sub(label.chars().count() + 2);
             format!(
-                "  {base}\x1b[2m╭──{base}\x1b[1m{label}{base}\x1b[2m{}╮{base}",
+                "  {base}╭──{base}\x1b[1m{label}{base}{}╮{base}",
                 "─".repeat(dashes)
             )
         };
@@ -408,7 +408,7 @@ impl<'a> AnsiCtx<'a> {
             let mut rest = raw;
             if rest.is_empty() {
                 self.push_line(&format!(
-                    "  {base}\x1b[2m│{base} {} {base}\x1b[2m│{base}",
+                    "  {base}│{base} {} {base}│{base}",
                     " ".repeat(inner)
                 ));
                 continue;
@@ -422,13 +422,13 @@ impl<'a> AnsiCtx<'a> {
                 let chunk = &rest[..take];
                 let pad = inner.saturating_sub(chunk.chars().count());
                 self.push_line(&format!(
-                    "  {base}\x1b[2m│{base} {chunk}{} {base}\x1b[2m│{base}",
+                    "  {base}│{base} {chunk}{} {base}│{base}",
                     " ".repeat(pad)
                 ));
                 rest = &rest[take..];
             }
         }
-        self.push_line(&format!("  {base}\x1b[2m╰{}╯{base}", "─".repeat(total)));
+        self.push_line(&format!("  {base}╰{}╯{base}", "─".repeat(total)));
     }
 
     fn render_table(&mut self, rows: &[TableRow]) {
@@ -461,7 +461,7 @@ impl<'a> AnsiCtx<'a> {
         let widths = fit_table_widths(&widths, MAX_WIDTH);
 
         let border = |l: &str, m: &str, r: &str| {
-            let mut s = format!("  {base}\x1b[2m{l}");
+            let mut s = format!("  {base}{l}");
             for (i, w) in widths.iter().enumerate() {
                 if i > 0 {
                     s.push_str(m);
@@ -482,14 +482,14 @@ impl<'a> AnsiCtx<'a> {
                 .collect();
             let height = wrapped.iter().map(|w| w.len()).max().unwrap_or(1);
             for line_idx in 0..height {
-                let mut line = format!("  {base}\x1b[2m│{base}");
+                let mut line = format!("  {base}│{base}");
                 for (i, col_lines) in wrapped.iter().enumerate() {
                     let piece = col_lines.get(line_idx).map(String::as_str).unwrap_or("");
                     let pad = widths[i].saturating_sub(piece.chars().count());
                     if *is_header {
-                        line.push_str(&format!(" {base}\x1b[1m{piece}{base}{} {base}\x1b[2m│{base}", " ".repeat(pad)));
+                        line.push_str(&format!(" {base}\x1b[1m{piece}{base}{} {base}│{base}", " ".repeat(pad)));
                     } else {
-                        line.push_str(&format!(" {piece}{} {base}\x1b[2m│{base}", " ".repeat(pad)));
+                        line.push_str(&format!(" {piece}{} {base}│{base}", " ".repeat(pad)));
                     }
                 }
                 self.push_line(&line);
@@ -576,8 +576,8 @@ impl<'a> AnsiCtx<'a> {
                     self.push_line(line);
                 }
                 match (*level).clamp(1, 6) {
-                    1 => self.push_line(&format!("{base}\x1b[2m{}{base}", "═".repeat(len))),
-                    2 => self.push_line(&format!("{base}\x1b[2m{}{base}", "─".repeat(len))),
+                    1 => self.push_line(&format!("{base}{}{base}", "═".repeat(len))),
+                    2 => self.push_line(&format!("{base}{}{base}", "─".repeat(len))),
                     _ => {}
                 }
                 self.push_line("");
@@ -594,7 +594,7 @@ impl<'a> AnsiCtx<'a> {
                 self.render_inline(children, &mut rendered);
                 self.sgr_stack.pop();
                 rendered.push_str(&base);
-                let gutter = format!("  {base}\x1b[2m│{base} ");
+                let gutter = format!("  {base}│{base} ");
                 for part in rendered.split('\n') {
                     for wrapped in wrap_ansi(part.trim(), MAX_WIDTH, &gutter, &gutter) {
                         self.push_line(&wrapped);
@@ -606,7 +606,7 @@ impl<'a> AnsiCtx<'a> {
                 self.ensure_blank_line();
                 let base = self.base_code();
                 self.push_line(&format!(
-                    "  {base}\x1b[2m{}{base}",
+                    "  {base}{}{base}",
                     "─".repeat(MAX_WIDTH.saturating_sub(4))
                 ));
             }
@@ -643,7 +643,7 @@ impl<'a> AnsiCtx<'a> {
                     let base = self.base_code();
                     self.ensure_blank_line();
                     for line in text.lines() {
-                        self.push_line(&format!("  \x1b[2m│{base} {line}"));
+                        self.push_line(&format!("  {base}│{base} {line}"));
                     }
                 }
             }
@@ -731,11 +731,11 @@ pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
             meta.push(d.as_str_lossy());
         }
         let inner = MAX_WIDTH - 4;
-        ctx.push_line(&format!("{base}\x1b[2m╭{}╮{base}", "─".repeat(inner + 2)));
+        ctx.push_line(&format!("{base}╭{}╮{base}", "─".repeat(inner + 2)));
         for line in wrap_cell_lines(t, inner) {
             let pad_t = inner.saturating_sub(line.chars().count());
             ctx.push_line(&format!(
-                "{base}\x1b[2m│{base} \x1b[1m{line}{base}{} {base}\x1b[2m│{base}",
+                "{base}│{base} \x1b[1m{line}{base}{} {base}│{base}",
                 " ".repeat(pad_t)
             ));
         }
@@ -744,12 +744,12 @@ pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
             for line in wrap_cell_lines(&m, inner) {
                 let pad_m = inner.saturating_sub(line.chars().count());
                 ctx.push_line(&format!(
-                    "{base}\x1b[2m│{base} \x1b[2m{line}{base}{} {base}\x1b[2m│{base}",
+                    "{base}│{base} {line}{base}{} {base}│{base}",
                     " ".repeat(pad_m)
                 ));
             }
         }
-        ctx.push_line(&format!("{base}\x1b[2m╰{}╯{base}", "─".repeat(inner + 2)));
+        ctx.push_line(&format!("{base}╰{}╯{base}", "─".repeat(inner + 2)));
     }
 
     ctx.render_nodes(&doc.body);
@@ -764,7 +764,7 @@ pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
     if !ctx.deferred_refs.is_empty() {
         ctx.ensure_blank_line();
         ctx.push_line(&format!("{base}\x1b[1mReferences{base}"));
-        ctx.push_line(&format!("{base}\x1b[2m──────────{base}"));
+        ctx.push_line(&format!("{base}──────────{base}"));
         let refs = std::mem::take(&mut ctx.deferred_refs);
         for (n, uri, label, is_internal) in refs {
             let display_uri = if is_internal {
@@ -772,7 +772,7 @@ pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
             } else {
                 uri.clone()
             };
-            let pfx = format!("  {base}\x1b[2m[{n}]{base} ");
+            let pfx = format!("  {base}[{n}]{base} ");
             let cont = " ".repeat(visible_len(&pfx));
             for wrapped in wrap_lines(
                 &format!("{label}: {display_uri}"),
@@ -790,10 +790,10 @@ pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
     if !ctx.notes.is_empty() {
         ctx.ensure_blank_line();
         ctx.push_line(&format!("{base}\x1b[1mNotes{base}"));
-        ctx.push_line(&format!("{base}\x1b[2m─────{base}"));
+        ctx.push_line(&format!("{base}─────{base}"));
         let notes = std::mem::take(&mut ctx.notes);
         for (i, note) in notes.iter().enumerate() {
-            let pfx = format!("  {base}\x1b[2m[^{}]{base} ", i + 1);
+            let pfx = format!("  {base}[^{}]{base} ", i + 1);
             let cont = " ".repeat(visible_len(&pfx));
             for (li, line) in wrap_lines(note, MAX_WIDTH.saturating_sub(visible_len(&pfx)).max(20))
                 .iter()
@@ -921,6 +921,6 @@ mod tests {
         assert!(!page.rendered.contains("References"));
         assert_eq!(page.links.len(), 1);
         // Box border uses page foreground truecolor SGR (#fabd2f = 250;189;47).
-        assert!(page.rendered.contains("38;2;250;189;47m\x1b[2m╭"));
+        assert!(page.rendered.contains("38;2;250;189;47m╭"));
     }
 }
