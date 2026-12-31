@@ -264,12 +264,26 @@ impl Server {
             None => Env::new(),
         };
 
-        if let Err(ee) = eval_document(&exprs, env) {
+        if let Err(ee) = eval_document(&exprs, env.clone()) {
+            let spans = top_level_spans(text);
+            let mut range = json!({
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 1 }
+            });
+            // Find the exact top-level form where evaluation first fails.
+            for idx in 0..exprs.len() {
+                if eval_document(&exprs[..=idx], env.clone()).is_err() {
+                    if let Some(&(sl, sc, el, ec)) = spans.get(idx) {
+                        range = json!({
+                            "start": { "line": sl, "character": sc },
+                            "end": { "line": el, "character": ec }
+                        });
+                    }
+                    break;
+                }
+            }
             diags.push(json!({
-                "range": {
-                    "start": { "line": 0, "character": 0 },
-                    "end": { "line": 0, "character": 1 }
-                },
+                "range": range,
                 "severity": 1,
                 "source": "seshao-lsp",
                 "message": ee.message
@@ -598,6 +612,118 @@ fn scan_defs(uri: &str, src: &str) -> Vec<DefLocation> {
     defs
 }
 
+/// Scan source spans `(start_line, start_col, end_line, end_col)` (0-based) for each
+/// top-level expression so eval errors highlight the offending form instead of line 0.
+fn top_level_spans(src: &str) -> Vec<(u32, u32, u32, u32)> {
+    let mut spans = Vec::new();
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    let mut line: u32 = 0;
+    let mut col: u32 = 0;
+
+    let advance = |i: &mut usize, line: &mut u32, col: &mut u32, c: char| {
+        *i += 1;
+        if c == '\n' {
+            *line += 1;
+            *col = 0;
+        } else {
+            *col += 1;
+        }
+    };
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            advance(&mut i, &mut line, &mut col, c);
+            continue;
+        }
+        if c == '@' {
+            while i < chars.len() && chars[i] != '\n' {
+                let ch = chars[i];
+                advance(&mut i, &mut line, &mut col, ch);
+            }
+            continue;
+        }
+        let (sl, sc) = (line, col);
+        if c == '(' {
+            let mut paren_depth = 0usize;
+            let mut bracket_depth = 0usize;
+            while i < chars.len() {
+                let ch = chars[i];
+                if bracket_depth > 0 {
+                    if ch == '\\' && i + 1 < chars.len() {
+                        advance(&mut i, &mut line, &mut col, ch);
+                        let esc = chars[i];
+                        advance(&mut i, &mut line, &mut col, esc);
+                        continue;
+                    }
+                    if ch == '[' {
+                        bracket_depth += 1;
+                    } else if ch == ']' {
+                        bracket_depth -= 1;
+                    }
+                    advance(&mut i, &mut line, &mut col, ch);
+                    continue;
+                }
+                if ch == '@' {
+                    while i < chars.len() && chars[i] != '\n' {
+                        let ch2 = chars[i];
+                        advance(&mut i, &mut line, &mut col, ch2);
+                    }
+                    continue;
+                }
+                if ch == '[' {
+                    bracket_depth = 1;
+                } else if ch == '(' {
+                    paren_depth += 1;
+                } else if ch == ')' {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    advance(&mut i, &mut line, &mut col, ch);
+                    if paren_depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                advance(&mut i, &mut line, &mut col, ch);
+            }
+            spans.push((sl, sc, line, col));
+        } else if c == '[' {
+            let mut bracket_depth = 0usize;
+            while i < chars.len() {
+                let ch = chars[i];
+                if ch == '\\' && i + 1 < chars.len() {
+                    advance(&mut i, &mut line, &mut col, ch);
+                    let esc = chars[i];
+                    advance(&mut i, &mut line, &mut col, esc);
+                    continue;
+                }
+                if ch == '[' {
+                    bracket_depth += 1;
+                } else if ch == ']' {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    advance(&mut i, &mut line, &mut col, ch);
+                    if bracket_depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                advance(&mut i, &mut line, &mut col, ch);
+            }
+            spans.push((sl, sc, line, col));
+        } else {
+            while i < chars.len()
+                && !chars[i].is_whitespace()
+                && !matches!(chars[i], '(' | ')' | '[' | ']' | '@')
+            {
+                let ch = chars[i];
+                advance(&mut i, &mut line, &mut col, ch);
+            }
+            spans.push((sl, sc, line, col));
+        }
+    }
+    spans
+}
+
 fn scan_headings(src: &str) -> Vec<HeadingSymbol> {
     let mut out = Vec::new();
     for (line_idx, line) in src.lines().enumerate() {
@@ -862,6 +988,25 @@ vec![1, 2]])
         let once = format_seshao(src, 2, true);
         let twice = format_seshao(&once, 2, true);
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn eval_diagnostics_highlight_offending_top_level_form() {
+        let src = "\
+(* :dark-background-color (# 000000))
+(* :dark-foreground-color (# fabd2f))
+
+(* :font [\"Monaspace Xenon\", ui-monospace, monospace])
+
+(def :dark-mode (:input)
+  (* :background (:dark-background-color)))
+";
+        let state = Server::new();
+        let diags = state.compute_diagnostics("file:///tmp/test.seshao", src);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0]["range"]["start"]["line"], 5);
+        assert_eq!(diags[0]["range"]["start"]["character"], 0);
+        assert_eq!(diags[0]["range"]["end"]["line"], 6);
     }
 }
 
