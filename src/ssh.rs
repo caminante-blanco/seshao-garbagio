@@ -68,13 +68,14 @@ impl SeshaoSshHandler {
         state.links = links;
 
         let osc = seshao_garbagio::render::ansi::page_osc_colors(page_bg, page_fg);
+        let fg = seshao_garbagio::render::ansi::page_base_fg(page_fg);
         let mut frame = format!("{osc}\x1b[0m\x1b[2J\x1b[H");
         frame.push_str(&out);
         if let Some(msg) = status_msg {
             frame.push_str(&format!("\r\n\x1b[33m{msg}\x1b[0m\r\n"));
         }
         frame.push_str(&format!(
-            "\r\n\x1b[2m[{}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m\r\n> ",
+            "\r\n{fg}\x1b[2m[{}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m{fg}\r\n> ",
             state.current
         ));
         session.data(channel, frame.into_bytes())?;

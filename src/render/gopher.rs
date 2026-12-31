@@ -698,7 +698,7 @@ mod tests {
             finger_socket: None,
             spartan_socket: None,
             gemini_socket: None,
-            ansi_socket: None,
+            telnet_socket: None,
             ssh_socket: None,
             https_cert: None,
             https_key: None,

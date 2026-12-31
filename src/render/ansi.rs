@@ -93,6 +93,14 @@ pub fn page_osc_colors(bg: Option<(u8, u8, u8)>, fg: Option<(u8, u8, u8)>) -> St
     out
 }
 
+/// Format SGR truecolor foreground escape for the page's default foreground color (if set).
+pub fn page_base_fg(fg: Option<(u8, u8, u8)>) -> String {
+    match fg {
+        Some((r, g, b)) => format!("\x1b[38;2;{r};{g};{b}m"),
+        None => String::new(),
+    }
+}
+
 /// Format OSC 111 / 110 + SGR reset sequences to restore terminal defaults on exit.
 pub fn reset_osc_colors() -> &'static str {
     "\x1b]111\x07\x1b]110\x07\x1b[0m"
@@ -134,6 +142,8 @@ struct AnsiCtx<'a> {
     base_sgr: SgrState,
     sgr_stack: Vec<SgrState>,
     refs: Vec<(usize, String, String, bool)>,
+    deferred_refs: Vec<(usize, String, String, bool)>,
+    inline_flush_refs: Vec<(usize, String, String, bool)>,
     notes: Vec<String>,
     skip_first_h1: Option<String>,
     has_output: bool,
@@ -170,22 +180,55 @@ impl<'a> AnsiCtx<'a> {
     }
 
     fn flush_paragraph(&mut self) {
-        if self.cur_line.is_empty() {
-            return;
+        if !self.cur_line.is_empty() {
+            let raw = std::mem::take(&mut self.cur_line);
+            if !raw.trim().is_empty() {
+                self.ensure_blank_line();
+                for wrapped in wrap_ansi(&raw, MAX_WIDTH, "", "") {
+                    self.push_line(&wrapped);
+                }
+            }
         }
-        let raw = std::mem::take(&mut self.cur_line);
-        if raw.trim().is_empty() {
-            return;
-        }
-        self.ensure_blank_line();
-        for wrapped in wrap_ansi(&raw, MAX_WIDTH, "", "") {
-            self.push_line(&wrapped);
+        let inline = std::mem::take(&mut self.inline_flush_refs);
+        if !inline.is_empty() {
+            let base = self.base_code();
+            for (n, uri, label, is_internal) in inline {
+                let display_uri = if is_internal {
+                    format!("{}{}", self.base_url.trim_end_matches('/'), uri)
+                } else {
+                    uri
+                };
+                let pfx = format!("  {base}\x1b[2m[{n}]{base} ");
+                let cont = " ".repeat(visible_len(&pfx));
+                for (li, line) in wrap_lines(
+                    &format!("{label}: {display_uri}"),
+                    MAX_WIDTH.saturating_sub(visible_len(&pfx)).max(20),
+                )
+                .iter()
+                .enumerate()
+                {
+                    let p = if li == 0 { &pfx } else { &cont };
+                    self.push_line(&format!("{p}{base}{line}"));
+                }
+            }
         }
     }
 
-    fn add_ref(&mut self, uri: String, label: String, is_internal: bool) -> usize {
+    fn add_ref(
+        &mut self,
+        uri: String,
+        label: String,
+        is_internal: bool,
+        inline: Option<bool>,
+    ) -> usize {
         let n = self.refs.len() + 1;
-        self.refs.push((n, uri, label, is_internal));
+        let entry = (n, uri, label, is_internal);
+        self.refs.push(entry.clone());
+        if inline == Some(true) {
+            self.inline_flush_refs.push(entry);
+        } else {
+            self.deferred_refs.push(entry);
+        }
         n
     }
 
@@ -272,8 +315,8 @@ impl<'a> AnsiCtx<'a> {
                     uri,
                     is_seshao,
                     with,
+                    inline,
                     children,
-                    ..
                 } => {
                     let text = plain_text_of(children);
                     let label = if text.is_empty() { uri.clone() } else { text };
@@ -292,7 +335,7 @@ impl<'a> AnsiCtx<'a> {
                         };
                         (rel, true)
                     };
-                    let n = self.add_ref(target, label.clone(), is_internal);
+                    let n = self.add_ref(target, label.clone(), is_internal, *inline);
                     let mut next = self.cur_sgr();
                     next.underline = true;
                     self.sgr_stack.push(next);
@@ -306,7 +349,7 @@ impl<'a> AnsiCtx<'a> {
                     self.apply_sgr(buf);
                     buf.push_str(&format!("\x1b[2m[{n}]\x1b[22m"));
                 }
-                Node::Image { uri, alt, .. } => {
+                Node::Image { uri, alt, inline } => {
                     let label = if alt.is_empty() {
                         format!("Image: {uri}")
                     } else {
@@ -317,7 +360,7 @@ impl<'a> AnsiCtx<'a> {
                     } else {
                         (uri.clone(), true)
                     };
-                    let n = self.add_ref(target, label.clone(), is_internal);
+                    let n = self.add_ref(target, label.clone(), is_internal, *inline);
                     buf.push_str(&format!("\x1b[3m[{label}]\x1b[23m\x1b[2m[{n}]\x1b[22m"));
                 }
                 Node::Note(ns) => {
@@ -351,11 +394,11 @@ impl<'a> AnsiCtx<'a> {
         let total = inner + 2;
 
         let top = if label.is_empty() {
-            format!("  \x1b[2m╭{}╮{base}", "─".repeat(total))
+            format!("  {base}\x1b[2m╭{}╮{base}", "─".repeat(total))
         } else {
             let dashes = total.saturating_sub(label.chars().count() + 2);
             format!(
-                "  \x1b[2m╭──{base}\x1b[1m{label}{base}\x1b[2m{}╮{base}",
+                "  {base}\x1b[2m╭──{base}\x1b[1m{label}{base}\x1b[2m{}╮{base}",
                 "─".repeat(dashes)
             )
         };
@@ -365,7 +408,7 @@ impl<'a> AnsiCtx<'a> {
             let mut rest = raw;
             if rest.is_empty() {
                 self.push_line(&format!(
-                    "  \x1b[2m│{base} {} \x1b[2m│{base}",
+                    "  {base}\x1b[2m│{base} {} {base}\x1b[2m│{base}",
                     " ".repeat(inner)
                 ));
                 continue;
@@ -379,13 +422,13 @@ impl<'a> AnsiCtx<'a> {
                 let chunk = &rest[..take];
                 let pad = inner.saturating_sub(chunk.chars().count());
                 self.push_line(&format!(
-                    "  \x1b[2m│{base} {chunk}{} \x1b[2m│{base}",
+                    "  {base}\x1b[2m│{base} {chunk}{} {base}\x1b[2m│{base}",
                     " ".repeat(pad)
                 ));
                 rest = &rest[take..];
             }
         }
-        self.push_line(&format!("  \x1b[2m╰{}╯{base}", "─".repeat(total)));
+        self.push_line(&format!("  {base}\x1b[2m╰{}╯{base}", "─".repeat(total)));
     }
 
     fn render_table(&mut self, rows: &[TableRow]) {
@@ -418,7 +461,7 @@ impl<'a> AnsiCtx<'a> {
         let widths = fit_table_widths(&widths, MAX_WIDTH);
 
         let border = |l: &str, m: &str, r: &str| {
-            let mut s = format!("  \x1b[2m{l}");
+            let mut s = format!("  {base}\x1b[2m{l}");
             for (i, w) in widths.iter().enumerate() {
                 if i > 0 {
                     s.push_str(m);
@@ -439,15 +482,14 @@ impl<'a> AnsiCtx<'a> {
                 .collect();
             let height = wrapped.iter().map(|w| w.len()).max().unwrap_or(1);
             for line_idx in 0..height {
-                let mut line = String::from("  \x1b[2m│");
-                line.push_str(&base);
+                let mut line = format!("  {base}\x1b[2m│{base}");
                 for (i, col_lines) in wrapped.iter().enumerate() {
                     let piece = col_lines.get(line_idx).map(String::as_str).unwrap_or("");
                     let pad = widths[i].saturating_sub(piece.chars().count());
                     if *is_header {
-                        line.push_str(&format!(" \x1b[1m{piece}{base}{} \x1b[2m│{base}", " ".repeat(pad)));
+                        line.push_str(&format!(" {base}\x1b[1m{piece}{base}{} {base}\x1b[2m│{base}", " ".repeat(pad)));
                     } else {
-                        line.push_str(&format!(" {piece}{} \x1b[2m│{base}", " ".repeat(pad)));
+                        line.push_str(&format!(" {piece}{} {base}\x1b[2m│{base}", " ".repeat(pad)));
                     }
                 }
                 self.push_line(&line);
@@ -534,8 +576,8 @@ impl<'a> AnsiCtx<'a> {
                     self.push_line(line);
                 }
                 match (*level).clamp(1, 6) {
-                    1 => self.push_line(&format!("\x1b[2m{}{base}", "═".repeat(len))),
-                    2 => self.push_line(&format!("\x1b[2m{}{base}", "─".repeat(len))),
+                    1 => self.push_line(&format!("{base}\x1b[2m{}{base}", "═".repeat(len))),
+                    2 => self.push_line(&format!("{base}\x1b[2m{}{base}", "─".repeat(len))),
                     _ => {}
                 }
                 self.push_line("");
@@ -552,7 +594,7 @@ impl<'a> AnsiCtx<'a> {
                 self.render_inline(children, &mut rendered);
                 self.sgr_stack.pop();
                 rendered.push_str(&base);
-                let gutter = format!("  \x1b[2m│{base} ");
+                let gutter = format!("  {base}\x1b[2m│{base} ");
                 for part in rendered.split('\n') {
                     for wrapped in wrap_ansi(part.trim(), MAX_WIDTH, &gutter, &gutter) {
                         self.push_line(&wrapped);
@@ -564,7 +606,7 @@ impl<'a> AnsiCtx<'a> {
                 self.ensure_blank_line();
                 let base = self.base_code();
                 self.push_line(&format!(
-                    "  \x1b[2m{}{base}",
+                    "  {base}\x1b[2m{}{base}",
                     "─".repeat(MAX_WIDTH.saturating_sub(4))
                 ));
             }
@@ -655,9 +697,12 @@ pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
     let title = doc.title();
     let page_bg = doc.page_background.as_deref().and_then(parse_hex_rgb);
     let page_fg = doc.page_foreground.as_deref().and_then(parse_hex_rgb);
-    // Page colors are applied via OSC 11 / OSC 10 in interactive sessions rather than
-    // SGR background fills on every line; keep `base_sgr` default so resets fall back cleanly.
-    let base_sgr = SgrState::default();
+    // Apply page foreground via SGR as well as OSC 10 so window dressing (boxes,
+    // rules, gutters, headers) respects `(* :foreground ...)` even in terminals that ignore OSC.
+    let base_sgr = SgrState {
+        fg: page_fg,
+        ..SgrState::default()
+    };
 
     let mut ctx = AnsiCtx {
         cfg,
@@ -668,6 +713,8 @@ pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
         base_sgr,
         sgr_stack: Vec::new(),
         refs: Vec::new(),
+        deferred_refs: Vec::new(),
+        inline_flush_refs: Vec::new(),
         notes: Vec::new(),
         skip_first_h1: title.clone(),
         has_output: false,
@@ -684,11 +731,11 @@ pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
             meta.push(d.as_str_lossy());
         }
         let inner = MAX_WIDTH - 4;
-        ctx.push_line(&format!("\x1b[2m╭{}╮{base}", "─".repeat(inner + 2)));
+        ctx.push_line(&format!("{base}\x1b[2m╭{}╮{base}", "─".repeat(inner + 2)));
         for line in wrap_cell_lines(t, inner) {
             let pad_t = inner.saturating_sub(line.chars().count());
             ctx.push_line(&format!(
-                "\x1b[2m│{base} \x1b[1m{line}{base}{} \x1b[2m│{base}",
+                "{base}\x1b[2m│{base} \x1b[1m{line}{base}{} {base}\x1b[2m│{base}",
                 " ".repeat(pad_t)
             ));
         }
@@ -697,32 +744,35 @@ pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
             for line in wrap_cell_lines(&m, inner) {
                 let pad_m = inner.saturating_sub(line.chars().count());
                 ctx.push_line(&format!(
-                    "\x1b[2m│{base} \x1b[2m{line}{base}{} \x1b[2m│{base}",
+                    "{base}\x1b[2m│{base} \x1b[2m{line}{base}{} {base}\x1b[2m│{base}",
                     " ".repeat(pad_m)
                 ));
             }
         }
-        ctx.push_line(&format!("\x1b[2m╰{}╯{base}", "─".repeat(inner + 2)));
+        ctx.push_line(&format!("{base}\x1b[2m╰{}╯{base}", "─".repeat(inner + 2)));
     }
 
     ctx.render_nodes(&doc.body);
     ctx.flush_paragraph();
 
-    let mut links = Vec::new();
+    let links: Vec<(usize, String, bool)> = ctx
+        .refs
+        .iter()
+        .map(|(n, uri, _, is_internal)| (*n, uri.clone(), *is_internal))
+        .collect();
     let base = ctx.base_code();
-    if !ctx.refs.is_empty() {
+    if !ctx.deferred_refs.is_empty() {
         ctx.ensure_blank_line();
-        ctx.push_line(&format!("\x1b[1mReferences{base}"));
-        ctx.push_line(&format!("\x1b[2m──────────{base}"));
-        let refs = std::mem::take(&mut ctx.refs);
+        ctx.push_line(&format!("{base}\x1b[1mReferences{base}"));
+        ctx.push_line(&format!("{base}\x1b[2m──────────{base}"));
+        let refs = std::mem::take(&mut ctx.deferred_refs);
         for (n, uri, label, is_internal) in refs {
             let display_uri = if is_internal {
                 format!("{}{}", ctx.base_url.trim_end_matches('/'), uri)
             } else {
                 uri.clone()
             };
-            links.push((n, uri, is_internal));
-            let pfx = format!("  \x1b[2m[{n}]{base} ");
+            let pfx = format!("  {base}\x1b[2m[{n}]{base} ");
             let cont = " ".repeat(visible_len(&pfx));
             for wrapped in wrap_lines(
                 &format!("{label}: {display_uri}"),
@@ -732,25 +782,25 @@ pub fn render_page(doc: &Document, cfg: &Config, base_url: &str) -> AnsiPage {
             .enumerate()
             {
                 let p = if wrapped.0 == 0 { &pfx } else { &cont };
-                ctx.push_line(&format!("{p}{}", wrapped.1));
+                ctx.push_line(&format!("{p}{base}{}", wrapped.1));
             }
         }
     }
 
     if !ctx.notes.is_empty() {
         ctx.ensure_blank_line();
-        ctx.push_line(&format!("\x1b[1mNotes{base}"));
-        ctx.push_line(&format!("\x1b[2m─────{base}"));
+        ctx.push_line(&format!("{base}\x1b[1mNotes{base}"));
+        ctx.push_line(&format!("{base}\x1b[2m─────{base}"));
         let notes = std::mem::take(&mut ctx.notes);
         for (i, note) in notes.iter().enumerate() {
-            let pfx = format!("  \x1b[2m[^{}]{base} ", i + 1);
+            let pfx = format!("  {base}\x1b[2m[^{}]{base} ", i + 1);
             let cont = " ".repeat(visible_len(&pfx));
             for (li, line) in wrap_lines(note, MAX_WIDTH.saturating_sub(visible_len(&pfx)).max(20))
                 .iter()
                 .enumerate()
             {
                 let p = if li == 0 { &pfx } else { &cont };
-                ctx.push_line(&format!("{p}{line}"));
+                ctx.push_line(&format!("{p}{base}{line}"));
             }
         }
     }
@@ -798,7 +848,7 @@ mod tests {
             finger_socket: None,
             spartan_socket: None,
             gemini_socket: None,
-            ansi_socket: None,
+            telnet_socket: None,
             ssh_socket: None,
             https_cert: None,
             https_key: None,
@@ -829,5 +879,48 @@ mod tests {
         assert!(!page.rendered.contains("\x1b[K"));
         // Inline code on light page bg still uses a subtly darkened tint, not dark-gray 48;5;237.
         assert!(!page.rendered.contains("48;5;237"));
+    }
+
+    #[test]
+    fn inline_ref_prints_inline_and_window_dressing_uses_page_foreground() {
+        let src = r#"
+(metadata :-title [Demo])
+(* :background (# 000000))
+(* :foreground (# fabd2f))
+(ref :-seshao [/index] :-inline :true [Go])
+"#;
+        let doc = crate::eval::eval_document_str(src, crate::eval::Env::new()).unwrap();
+        let cfg = Config {
+            content_root: std::path::PathBuf::from("."),
+            http_socket: None,
+            https_socket: None,
+            gopher_socket: None,
+            finger_socket: None,
+            spartan_socket: None,
+            gemini_socket: None,
+            telnet_socket: None,
+            ssh_socket: None,
+            https_cert: None,
+            https_key: None,
+            gemini_cert: None,
+            gemini_key: None,
+            ssh_host_key: None,
+            acme_webroot: None,
+            site_title: "Test".to_string(),
+            site_author: None,
+            public_host: None,
+            seshao_prefix: "/s".to_string(),
+            max_connections: 100,
+            max_http_connections: 100,
+            max_other_connections: 100,
+            max_ssh_connections: 100,
+            custom_logic: CustomLogicConfig::default(),
+        };
+        let page = render_page(&doc, &cfg, "ssh://127.0.0.1:2222");
+        assert!(page.rendered.contains("ssh://127.0.0.1:2222/s/index"));
+        assert!(!page.rendered.contains("References"));
+        assert_eq!(page.links.len(), 1);
+        // Box border uses page foreground truecolor SGR (#fabd2f = 250;189;47).
+        assert!(page.rendered.contains("38;2;250;189;47m\x1b[2m╭"));
     }
 }

@@ -39,7 +39,7 @@ Add to your Emacs config (and put `target/debug/seshao-lsp` or `target/release/s
 ## Interactive Side-by-Side Preview
 
 ```bash
-# Opens HTTP in browser + full tmux windows (gopher, gemini, finger, spartan, ansi, ssh)
+# Opens HTTP in browser + full tmux windows (gopher, gemini, finger, spartan, telnet, ssh)
 ./scripts/preview.sh /
 
 # Non-interactive snapshot of all 5 protocols

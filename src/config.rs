@@ -13,7 +13,8 @@ pub struct Config {
     pub finger_socket: Option<SocketAddr>,
     pub spartan_socket: Option<SocketAddr>,
     pub gemini_socket: Option<SocketAddr>,
-    pub ansi_socket: Option<SocketAddr>,
+    #[serde(alias = "ansi_socket")]
+    pub telnet_socket: Option<SocketAddr>,
     pub ssh_socket: Option<SocketAddr>,
     pub https_cert: Option<PathBuf>,
     pub https_key: Option<PathBuf>,

@@ -310,13 +310,13 @@ async fn main() {
             }
         }));
     }
-    if let Some(addr) = cfg.ansi_socket {
+    if let Some(addr) = cfg.telnet_socket {
         let c = Arc::clone(&cfg);
         let sh = site_handle.clone();
         let gs = Arc::clone(&global_sem);
         handles.push(tokio::spawn(async move {
-            if let Err(e) = run_ansi(c, sh, addr, gs).await {
-                eprintln!("ansi server error: {e}");
+            if let Err(e) = run_telnet(c, sh, addr, gs).await {
+                eprintln!("telnet server error: {e}");
             }
         }));
     }
@@ -325,7 +325,7 @@ async fn main() {
         let sh = site_handle.clone();
         let gs = Arc::clone(&global_sem);
         handles.push(tokio::spawn(async move {
-            let base_url = format_base_url(&c, "ansi", addr, 22);
+            let base_url = format_base_url(&c, "ssh", addr, 22);
             if let Err(e) = ssh::run_ssh(c, sh, addr, base_url, gs).await {
                 eprintln!("ssh server error: {e}");
             }
@@ -1413,7 +1413,7 @@ async fn handle_gemini(
 // ANSI / Telnet (RFC 854 IAC on port 23; stays silent for one-shot raw TCP `nc`)
 // ---------------------------------------------------------------------------
 
-async fn run_ansi(
+async fn run_telnet(
     cfg: Arc<Config>,
     site: SiteHandle,
     addr: SocketAddr,
@@ -1421,8 +1421,8 @@ async fn run_ansi(
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     let proto_sem = Arc::new(Semaphore::new(cfg.max_other_connections));
-    let base_url = format_base_url(&cfg, "ansi", addr, 23);
-    println!("ansi    listening on tcp://{addr} (RFC 854 IAC enabled)");
+    let base_url = format_base_url(&cfg, "telnet", addr, 23);
+    println!("telnet  listening on telnet://{addr} (RFC 854 IAC enabled)");
     loop {
         let (stream, peer) = accept_conn(&listener).await;
         let peer_ip = peer.ip().to_canonical();
@@ -1438,8 +1438,8 @@ async fn run_ansi(
         let bu = base_url.clone();
         tokio::spawn(async move {
             let _permits = (gp, pp);
-            println!("proto=ansi ip={peer_ip} connect");
-            let _ = handle_ansi(stream, c, sh, bu, peer_ip).await;
+            println!("proto=telnet ip={peer_ip} connect");
+            let _ = handle_telnet(stream, c, sh, bu, peer_ip).await;
         });
     }
 }
@@ -1535,7 +1535,7 @@ pub fn render_ansi_route(
     }
 }
 
-async fn render_ansi_frame<W: AsyncWrite + Unpin>(
+async fn render_telnet_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     cfg: &Config,
     site_handle: &SiteHandle,
@@ -1545,6 +1545,7 @@ async fn render_ansi_frame<W: AsyncWrite + Unpin>(
 ) -> std::io::Result<Vec<(usize, String, bool)>> {
     let (out, links, page_bg, page_fg) = render_ansi_route(cfg, site_handle, current, base_url);
     let osc = render::ansi::page_osc_colors(page_bg, page_fg);
+    let fg = render::ansi::page_base_fg(page_fg);
     let mut frame = format!("{osc}\x1b[0m\x1b[2J\x1b[H");
     frame.push_str(&out);
     if let Some(msg) = status_msg {
@@ -1552,13 +1553,13 @@ async fn render_ansi_frame<W: AsyncWrite + Unpin>(
     }
     let max_n = links.len();
     frame.push_str(&format!(
-        "\r\n\x1b[2m[{current}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m\r\n> "
+        "\r\n{fg}\x1b[2m[{current}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m{fg}\r\n> "
     ));
     write_all_timed(writer, frame.as_bytes()).await?;
     Ok(links)
 }
 
-async fn handle_ansi(
+async fn handle_telnet(
     stream: TcpStream,
     cfg: Arc<Config>,
     site_handle: SiteHandle,
@@ -1597,7 +1598,7 @@ async fn handle_ansi(
         }
         if !saw_iac && let Some(path_str) = ready_cmd {
             let trimmed = path_str.trim();
-            println!("proto=ansi ip={peer_ip} req=\"{}\"", sanitize_log(trimmed, MAX_LOG_LEN));
+            println!("proto=telnet ip={peer_ip} req=\"{}\"", sanitize_log(trimmed, MAX_LOG_LEN));
             let req_path = if trimmed.is_empty() { "/" } else { trimmed };
             let (out, _, page_bg, page_fg) =
                 render_ansi_route(&cfg, &site_handle, req_path, &base_url);
@@ -1609,12 +1610,12 @@ async fn handle_ansi(
         }
     }
 
-    // Interactive ANSI / Telnet BBS session loop.
+    // Interactive Telnet BBS session loop.
     let mut current = "/".to_string();
     let mut history: Vec<String> = Vec::new();
     let mut status_msg: Option<String> = None;
     let mut links =
-        render_ansi_frame(&mut writer, &cfg, &site_handle, &current, &base_url, None).await?;
+        render_telnet_frame(&mut writer, &cfg, &site_handle, &current, &base_url, None).await?;
 
     let mut last_was_cr = false;
     let mut esc = ssh::EscState::None;
@@ -1766,7 +1767,7 @@ async fn handle_ansi(
         for cmd in cmds {
             let cmd = cmd.trim();
             println!(
-                "proto=ansi ip={peer_ip} event=input cmd=\"{}\"",
+                "proto=telnet ip={peer_ip} event=input cmd=\"{}\"",
                 sanitize_log(cmd, MAX_LOG_LEN)
             );
             if cmd.eq_ignore_ascii_case("q") || cmd.eq_ignore_ascii_case("quit") {
@@ -1814,7 +1815,7 @@ async fn handle_ansi(
                 status_msg = Some(format!("Unknown command: {cmd}"));
             }
 
-            links = render_ansi_frame(
+            links = render_telnet_frame(
                 &mut writer,
                 &cfg,
                 &site_handle,
