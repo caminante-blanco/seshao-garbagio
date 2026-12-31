@@ -63,6 +63,8 @@ pub struct Site {
     pub finger_levels: HashMap<String, String>,
     /// Optional sanitized `/fonts/fonts.css` contents for inlining into HTML `<style>`.
     pub inline_fonts_css: Option<String>,
+    /// Optional first `.woff2` font href parsed from `inline_fonts_css` for `<link rel="preload">`.
+    pub preload_font_href: Option<String>,
     pub fingerprint: SiteFingerprint,
 }
 
@@ -327,6 +329,9 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         }
         _ => None,
     };
+    let preload_font_href = inline_fonts_css
+        .as_deref()
+        .and_then(extract_first_woff2_href);
 
     // Determine which directories have `.seshao` posts directly or in descendants so
     // asset-only directories (like `fonts/`) are omitted from Finger `Nested levels:`.
@@ -415,8 +420,37 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         dirs,
         finger_levels,
         inline_fonts_css,
+        preload_font_href,
         fingerprint,
     })
+}
+
+fn extract_first_woff2_href(css: &str) -> Option<String> {
+    let mut rest = css;
+    while let Some(idx) = rest.find("url(") {
+        let after = rest[idx + 4..].trim_start();
+        let (candidate, next_rest) = if let Some(q) = after.strip_prefix('"') {
+            let end = q.find('"')?;
+            (&q[..end], &q[end + 1..])
+        } else if let Some(q) = after.strip_prefix('\'') {
+            let end = q.find('\'')?;
+            (&q[..end], &q[end + 1..])
+        } else {
+            let end = after.find(')')?;
+            (after[..end].trim(), &after[end + 1..])
+        };
+        if candidate.starts_with('/')
+            && !candidate.starts_with("//")
+            && candidate.ends_with(".woff2")
+            && !candidate
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | ' '))
+        {
+            return Some(candidate.to_string());
+        }
+        rest = next_rest;
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -717,6 +751,14 @@ mod tests {
             site.inline_fonts_css.as_deref(),
             Some("@font-face { font-family: \"Test\"; }")
         );
+        assert_eq!(
+            extract_first_woff2_href(
+                "@font-face { src: url(\"/fonts/ascii.woff2\") format(\"woff2\"); } @font-face { src: url(\"/fonts/ext.woff2\"); }"
+            )
+            .as_deref(),
+            Some("/fonts/ascii.woff2")
+        );
+        assert_eq!(extract_first_woff2_href("@font-face { src: url(\"https://evil/x.woff2\"); }"), None);
 
         let _ = fs::remove_dir_all(&tmp);
     }

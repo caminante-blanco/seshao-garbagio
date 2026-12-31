@@ -433,7 +433,10 @@ pub async fn run_ssh(
 
     loop {
         let (stream, peer_addr) = match listener.accept().await {
-            Ok(pair) => pair,
+            Ok(pair) => {
+                let _ = pair.0.set_nodelay(true);
+                pair
+            }
             Err(e) => {
                 eprintln!("ssh accept error: {e}");
                 continue;

@@ -1,5 +1,7 @@
 mod ssh;
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -11,6 +13,7 @@ use seshao_garbagio::render::{self, extract_query_param, extract_with_param, per
 use seshao_garbagio::site::{Site, StaticEntry, build_site, compute_fingerprint};
 use seshao_garbagio::telnet::{TelnetEvent, TelnetParser};
 use std::fs;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -417,10 +420,34 @@ async fn write_all_timed<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) ->
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "flush timed out"))?
 }
 
+async fn write_head_and_body_timed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    head: &[u8],
+    body: &[u8],
+) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(head.len() + body.len());
+    buf.extend_from_slice(head);
+    buf.extend_from_slice(body);
+    write_all_timed(writer, &buf).await
+}
+
+async fn write_no_flush_timed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(bytes))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))?
+}
+
 async fn accept_conn(listener: &TcpListener) -> (TcpStream, SocketAddr) {
     loop {
         match listener.accept().await {
-            Ok(pair) => return pair,
+            Ok((stream, addr)) => {
+                // Disable Nagle so coalesced header+body writes never stall on Delayed ACK.
+                let _ = stream.set_nodelay(true);
+                return (stream, addr);
+            }
             Err(_) => {
                 // Brief sleep avoids busy-spinning on EMFILE / ENFILE.
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -582,7 +609,7 @@ fn render_with_format(
     port: u16,
     self_selector: &str,
     base_url: &str,
-    inline_fonts_css: Option<&str>,
+    html_assets: Option<(Option<&str>, Option<&str>)>,
 ) -> (&'static str, Vec<u8>) {
     let effective = match format {
         SeshaoFormat::Native => match native_protocol {
@@ -595,10 +622,14 @@ fn render_with_format(
         other => other,
     };
     match effective {
-        SeshaoFormat::Html => (
-            "text/html; charset=utf-8",
-            render::html::render_document_with_css(doc, cfg, inline_fonts_css).into_bytes(),
-        ),
+        SeshaoFormat::Html => {
+            let (inline_css, preload_href) = html_assets.unwrap_or((None, None));
+            (
+                "text/html; charset=utf-8",
+                render::html::render_document_with_assets(doc, cfg, inline_css, preload_href)
+                    .into_bytes(),
+            )
+        }
         SeshaoFormat::Txt => {
             let mut text = render::finger::render_document(doc, cfg, native_protocol, base_url);
             if native_protocol == "gopher" {
@@ -732,6 +763,8 @@ pub(crate) fn sanitize_log(s: &str, max_len: usize) -> String {
     out
 }
 
+const MIN_GZIP_BYTES: usize = 256;
+
 fn cache_control_for(content_type: &str) -> &'static str {
     if content_type.starts_with("font/") {
         "Cache-Control: public, max-age=31536000, immutable\r\n"
@@ -740,8 +773,84 @@ fn cache_control_for(content_type: &str) -> &'static str {
         || content_type.starts_with("image/")
     {
         "Cache-Control: public, max-age=86400\r\n"
+    } else if content_type.starts_with("application/atom+xml")
+        || content_type.starts_with("application/rss+xml")
+        || content_type.starts_with("application/feed+json")
+    {
+        "Cache-Control: public, max-age=300\r\n"
     } else {
         ""
+    }
+}
+
+fn is_compressible_mime(content_type: &str) -> bool {
+    content_type.starts_with("text/")
+        || content_type.starts_with("application/json")
+        || content_type.starts_with("application/xml")
+        || content_type.starts_with("application/atom+xml")
+        || content_type.starts_with("application/rss+xml")
+        || content_type.starts_with("application/feed+json")
+        || content_type.starts_with("image/svg+xml")
+}
+
+fn accepts_gzip(header_val: &str) -> bool {
+    for part in header_val.split(',') {
+        let mut pieces = part.split(';');
+        let Some(enc) = pieces.next().map(str::trim) else {
+            continue;
+        };
+        if !enc.eq_ignore_ascii_case("gzip") {
+            continue;
+        }
+        let mut rejected = false;
+        for param in pieces {
+            if let Some((k, v)) = param.split_once('=')
+                && k.trim().eq_ignore_ascii_case("q")
+                && v.trim().parse::<f32>().is_ok_and(|q| q <= 0.0)
+            {
+                rejected = true;
+                break;
+            }
+        }
+        if !rejected {
+            return true;
+        }
+    }
+    false
+}
+
+fn fnv1a_64_etag(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("W/\"{hash:016x}-{:x}\"", bytes.len())
+}
+
+fn if_none_match_matches(header_val: &str, etag: &str) -> bool {
+    let bare_etag = etag.strip_prefix("W/").unwrap_or(etag);
+    for tok in header_val.split(',') {
+        let t = tok.trim();
+        if t == "*" {
+            return true;
+        }
+        let bare_t = t.strip_prefix("W/").unwrap_or(t);
+        if bare_t == bare_etag {
+            return true;
+        }
+    }
+    false
+}
+
+fn gzip_compress(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::with_capacity(bytes.len() / 2), Compression::fast());
+    enc.write_all(bytes).ok()?;
+    let out = enc.finish().ok()?;
+    if out.len() < bytes.len() {
+        Some(out)
+    } else {
+        None
     }
 }
 
@@ -806,6 +915,8 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         let mut req_host: Option<String> = None;
         let mut conn_close = false;
         let mut conn_keep_alive = false;
+        let mut req_accepts_gzip = false;
+        let mut req_if_none_match: Option<String> = None;
         let mut logged_headers = serde_json::Map::new();
         let mut logged_hdr_bytes = 0usize;
         let hdr_deadline = tokio::time::Instant::now() + READ_TIMEOUT;
@@ -855,6 +966,14 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                                     conn_keep_alive = true;
                                 }
                             }
+                        } else if key.eq_ignore_ascii_case("accept-encoding") {
+                            if accepts_gzip(val) {
+                                req_accepts_gzip = true;
+                            }
+                        } else if req_if_none_match.is_none()
+                            && key.eq_ignore_ascii_case("if-none-match")
+                        {
+                            req_if_none_match = Some(val.to_string());
                         }
                         if logged_hdr_bytes < 2048 {
                             let clean_k = sanitize_hdr_val(key, 64);
@@ -1027,9 +1146,23 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     port,
                     req_path,
                     base_url,
-                    site.inline_fonts_css.as_deref(),
+                    Some((
+                        site.inline_fonts_css.as_deref(),
+                        site.preload_font_href.as_deref(),
+                    )),
                 );
-                write_http(&mut writer, 200, "OK", ct, &body, is_head, keep_alive).await?;
+                write_http_ex(
+                    &mut writer,
+                    200,
+                    "OK",
+                    ct,
+                    &body,
+                    is_head,
+                    keep_alive,
+                    req_if_none_match.as_deref(),
+                    req_accepts_gzip,
+                )
+                .await?;
             }
             ResolvedTarget::UnknownWrapper => {
                 let body = render::html::render_error(404, "Not Found");
@@ -1047,7 +1180,7 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             ResolvedTarget::Dir { key, entries } => {
                 let title = format!("Index of {key}");
                 let html = render::html::render_directory(&cfg, &title, &entries);
-                write_http(
+                write_http_ex(
                     &mut writer,
                     200,
                     "OK",
@@ -1055,11 +1188,24 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     html.as_bytes(),
                     is_head,
                     keep_alive,
+                    req_if_none_match.as_deref(),
+                    req_accepts_gzip,
                 )
                 .await?;
             }
             ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes }) => {
-                write_http(&mut writer, 200, "OK", mime, &bytes, is_head, keep_alive).await?;
+                write_http_ex(
+                    &mut writer,
+                    200,
+                    "OK",
+                    mime,
+                    &bytes,
+                    is_head,
+                    keep_alive,
+                    req_if_none_match.as_deref(),
+                    req_accepts_gzip,
+                )
+                .await?;
             }
             ResolvedTarget::Static(StaticEntry::OnDisk { mime, path, .. }) => {
                 let Ok(file) = tokio::fs::File::open(&path).await else {
@@ -1085,8 +1231,10 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\n{cache_hdr}X-Content-Type-Options: nosniff\r\n{}\r\n",
                     connection_hdr(keep_alive)
                 );
-                write_all_timed(&mut writer, head.as_bytes()).await?;
-                if !is_head {
+                if is_head {
+                    write_all_timed(&mut writer, head.as_bytes()).await?;
+                } else {
+                    write_no_flush_timed(&mut writer, head.as_bytes()).await?;
                     stream_open_file_timed(&mut writer, file).await?;
                 }
             }
@@ -1122,17 +1270,64 @@ async fn write_http<W: AsyncWrite + Unpin>(
     is_head: bool,
     keep_alive: bool,
 ) -> std::io::Result<()> {
+    write_http_ex(writer, code, reason, content_type, body, is_head, keep_alive, None, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_http_ex<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    code: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    is_head: bool,
+    keep_alive: bool,
+    if_none_match: Option<&str>,
+    client_accepts_gzip: bool,
+) -> std::io::Result<()> {
     let cache_hdr = cache_control_for(content_type);
+    let compressible = code == 200 && is_compressible_mime(content_type);
+    let vary_hdr = if compressible {
+        "Vary: Accept-Encoding\r\n"
+    } else {
+        ""
+    };
+    let etag_hdr = if code == 200 {
+        let etag = fnv1a_64_etag(body);
+        if let Some(inm) = if_none_match
+            && if_none_match_matches(inm, &etag)
+        {
+            let head = format!(
+                "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\n{cache_hdr}{vary_hdr}X-Content-Type-Options: nosniff\r\n{}\r\n",
+                connection_hdr(keep_alive)
+            );
+            return write_all_timed(writer, head.as_bytes()).await;
+        }
+        format!("ETag: {etag}\r\n")
+    } else {
+        String::new()
+    };
+
+    let gzipped = if compressible && client_accepts_gzip && body.len() >= MIN_GZIP_BYTES {
+        gzip_compress(body)
+    } else {
+        None
+    };
+    let (payload, enc_hdr): (&[u8], &str) = match gzipped.as_deref() {
+        Some(gz) => (gz, "Content-Encoding: gzip\r\n"),
+        None => (body, ""),
+    };
+
     let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{cache_hdr}X-Content-Type-Options: nosniff\r\n{}\r\n",
-        body.len(),
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{enc_hdr}{vary_hdr}{etag_hdr}{cache_hdr}X-Content-Type-Options: nosniff\r\n{}\r\n",
+        payload.len(),
         connection_hdr(keep_alive)
     );
-    write_all_timed(writer, head.as_bytes()).await?;
-    if !is_head {
-        write_all_timed(writer, body).await?;
+    if is_head {
+        write_all_timed(writer, head.as_bytes()).await
+    } else {
+        write_head_and_body_timed(writer, head.as_bytes(), payload).await
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1443,23 +1638,20 @@ async fn handle_spartan(
                 &base_url,
                 None,
             );
-            write_all_timed(&mut writer, format!("2 {ct}\r\n").as_bytes()).await?;
-            write_all_timed(&mut writer, &body).await
+            write_head_and_body_timed(&mut writer, format!("2 {ct}\r\n").as_bytes(), &body).await
         }
         ResolvedTarget::Dir { key, entries } => {
             let body = render::spartan::render_directory(&cfg, &format!("Index of {key}"), &entries);
-            write_all_timed(&mut writer, b"2 text/gemini; charset=utf-8\r\n").await?;
-            write_all_timed(&mut writer, body.as_bytes()).await
+            write_head_and_body_timed(&mut writer, b"2 text/gemini; charset=utf-8\r\n", body.as_bytes()).await
         }
         ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes }) => {
-            write_all_timed(&mut writer, format!("2 {mime}\r\n").as_bytes()).await?;
-            write_all_timed(&mut writer, &bytes).await
+            write_head_and_body_timed(&mut writer, format!("2 {mime}\r\n").as_bytes(), &bytes).await
         }
         ResolvedTarget::Static(StaticEntry::OnDisk { mime, path, .. }) => {
             let Ok(file) = tokio::fs::File::open(&path).await else {
                 return write_all_timed(&mut writer, b"4 Not found\r\n").await;
             };
-            write_all_timed(&mut writer, format!("2 {mime}\r\n").as_bytes()).await?;
+            write_no_flush_timed(&mut writer, format!("2 {mime}\r\n").as_bytes()).await?;
             stream_open_file_timed(&mut writer, file).await
         }
         ResolvedTarget::UnknownWrapper | ResolvedTarget::NotFound => {
@@ -1575,23 +1767,20 @@ async fn handle_gemini(
                 &base_url,
                 None,
             );
-            write_all_timed(&mut writer, format!("20 {ct}\r\n").as_bytes()).await?;
-            write_all_timed(&mut writer, &body).await
+            write_head_and_body_timed(&mut writer, format!("20 {ct}\r\n").as_bytes(), &body).await
         }
         ResolvedTarget::Dir { key, entries } => {
             let body = render::gemini::render_directory(&cfg, &format!("Index of {key}"), &entries);
-            write_all_timed(&mut writer, b"20 text/gemini; charset=utf-8\r\n").await?;
-            write_all_timed(&mut writer, body.as_bytes()).await
+            write_head_and_body_timed(&mut writer, b"20 text/gemini; charset=utf-8\r\n", body.as_bytes()).await
         }
         ResolvedTarget::Static(StaticEntry::InMemory { mime, bytes }) => {
-            write_all_timed(&mut writer, format!("20 {mime}\r\n").as_bytes()).await?;
-            write_all_timed(&mut writer, &bytes).await
+            write_head_and_body_timed(&mut writer, format!("20 {mime}\r\n").as_bytes(), &bytes).await
         }
         ResolvedTarget::Static(StaticEntry::OnDisk { mime, path, .. }) => {
             let Ok(file) = tokio::fs::File::open(&path).await else {
                 return write_all_timed(&mut writer, b"51 Not found\r\n").await;
             };
-            write_all_timed(&mut writer, format!("20 {mime}\r\n").as_bytes()).await?;
+            write_no_flush_timed(&mut writer, format!("20 {mime}\r\n").as_bytes()).await?;
             stream_open_file_timed(&mut writer, file).await
         }
         ResolvedTarget::UnknownWrapper | ResolvedTarget::NotFound => {
@@ -1795,7 +1984,7 @@ async fn handle_telnet(
                 render_ansi_route(&cfg, &site_handle, req_path, &base_url);
             if page_bg.is_some() || page_fg.is_some() {
                 let osc = render::ansi::page_osc_colors(page_bg, page_fg);
-                write_all_timed(&mut writer, osc.as_bytes()).await?;
+                return write_head_and_body_timed(&mut writer, osc.as_bytes(), out.as_bytes()).await;
             }
             return write_all_timed(&mut writer, out.as_bytes()).await;
         }
@@ -2040,6 +2229,78 @@ mod tests {
             "Cache-Control: public, max-age=86400\r\n"
         );
         assert_eq!(cache_control_for("text/html; charset=utf-8"), "");
+        assert_eq!(
+            cache_control_for("application/atom+xml; charset=utf-8"),
+            "Cache-Control: public, max-age=300\r\n"
+        );
+        assert!(accepts_gzip("gzip, deflate, br"));
+        assert!(accepts_gzip("br;q=1.0, gzip;q=0.5"));
+        assert!(!accepts_gzip("gzip;q=0, br"));
+        assert!(!accepts_gzip("identity"));
+        assert!(if_none_match_matches("W/\"abc-1\"", "W/\"abc-1\""));
+        assert!(if_none_match_matches("\"other\", \"abc-1\"", "W/\"abc-1\""));
+        assert!(if_none_match_matches("*", "W/\"abc-1\""));
+        assert!(!if_none_match_matches("\"nope\"", "W/\"abc-1\""));
+    }
+
+    #[tokio::test]
+    async fn http_gzip_etag_and_304_work_without_breaking_plain_clients() {
+        let html = "<!DOCTYPE html><html><body><p>Hello world repeated many times for gzip compression! </p></body></html>".repeat(8);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let write_task = tokio::spawn(async move {
+            let (mut _r, mut w) = tokio::io::split(server);
+            let etag = fnv1a_64_etag(html.as_bytes());
+            // 1. Plain client (no Accept-Encoding) gets raw bytes + ETag.
+            write_http_ex(
+                &mut w,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+                false,
+                true,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            // 2. Gzip client gets Content-Encoding: gzip + Vary: Accept-Encoding.
+            write_http_ex(
+                &mut w,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+                false,
+                true,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            // 3. Matching If-None-Match gets 304 Not Modified.
+            write_http_ex(
+                &mut w,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+                false,
+                false,
+                Some(&etag),
+                true,
+            )
+            .await
+            .unwrap();
+        });
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        write_task.await.unwrap();
+        let lossy = String::from_utf8_lossy(&out);
+        assert!(lossy.contains("Vary: Accept-Encoding\r\n"));
+        assert!(lossy.contains("ETag: W/\""));
+        assert!(lossy.contains("Content-Encoding: gzip\r\n"));
+        assert!(lossy.contains("HTTP/1.1 304 Not Modified\r\n"));
     }
 
     #[tokio::test]

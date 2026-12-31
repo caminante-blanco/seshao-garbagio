@@ -356,13 +356,22 @@ pub fn render_body_fragment(doc: &Document, cfg: &Config) -> String {
 }
 
 pub fn render_document(doc: &Document, cfg: &Config) -> String {
-    render_document_with_css(doc, cfg, None)
+    render_document_with_assets(doc, cfg, None, None)
 }
 
 pub fn render_document_with_css(
     doc: &Document,
     cfg: &Config,
     inline_css: Option<&str>,
+) -> String {
+    render_document_with_assets(doc, cfg, inline_css, None)
+}
+
+pub fn render_document_with_assets(
+    doc: &Document,
+    cfg: &Config,
+    inline_css: Option<&str>,
+    preload_font_href: Option<&str>,
 ) -> String {
     let title = doc
         .title()
@@ -377,15 +386,31 @@ pub fn render_document_with_css(
         ));
     }
 
+    let preload_link = match preload_font_href {
+        Some(href)
+            if href.starts_with('/')
+                && !href.starts_with("//")
+                && href.ends_with(".woff2") =>
+        {
+            format!(
+                "  <link rel=\"preload\" as=\"font\" type=\"font/woff2\" href=\"{}\" crossorigin>\n",
+                escape_attr(href)
+            )
+        }
+        _ => String::new(),
+    };
+
     let safe_inline_css = inline_css
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.to_ascii_lowercase().contains("</style"));
     let mut inline_css_block = String::new();
     if let Some(css) = safe_inline_css {
         for line in css.lines() {
-            inline_css_block.push_str("    ");
-            inline_css_block.push_str(line);
-            inline_css_block.push('\n');
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                inline_css_block.push_str(trimmed);
+                inline_css_block.push('\n');
+            }
         }
     }
 
@@ -395,26 +420,27 @@ pub fn render_document_with_css(
     let page_font_size = doc.page_font_size.as_deref();
     let mut page_theme_css = String::new();
     if page_bg.is_some() || page_fg.is_some() || page_font.is_some() || page_font_size.is_some() {
-        page_theme_css.push_str("    body {");
+        page_theme_css.push_str("body{");
         if let Some(bg) = page_bg.filter(|s| is_valid_hex_color(s)) {
-            page_theme_css.push_str(&format!(" background-color: #{bg};"));
+            page_theme_css.push_str(&format!("background-color:#{bg};"));
         }
         if let Some(fg) = page_fg.filter(|s| is_valid_hex_color(s)) {
-            page_theme_css.push_str(&format!(" color: #{fg};"));
+            page_theme_css.push_str(&format!("color:#{fg};"));
         }
         if let Some(font) = page_font.filter(|s| is_safe_css_font(s)) {
-            page_theme_css.push_str(&format!(" font-family: {font};"));
+            page_theme_css.push_str(&format!("font-family:{font};"));
         }
         if let Some(size) = page_font_size.filter(|s| is_valid_css_number(s)) {
-            page_theme_css.push_str(&format!(" font-size: {size}rem;"));
+            page_theme_css.push_str(&format!("font-size:{size}rem;"));
         }
-        page_theme_css.push_str(" }\n");
+        page_theme_css.push_str("}\n");
     }
 
     let body = render_body_fragment(doc, cfg);
 
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n  <link rel=\"alternate\" type=\"application/atom+xml\" title=\"Atom Feed\" href=\"/atom.xml\">\n  <link rel=\"alternate\" type=\"application/rss+xml\" title=\"RSS Feed\" href=\"/rss.xml\">\n  <link rel=\"alternate\" type=\"application/feed+json\" title=\"JSON Feed\" href=\"/feed.json\">\n  <title>{}</title>\n{}  <style>\n{}    body {{ max-width: 72ch; margin: 2rem auto; padding: 0 1rem; font-family: system-ui, sans-serif; line-height: 1.55; }}\n{}    a {{ color: inherit; }}\n    hr {{ color: inherit; border: none; border-top: 1px solid currentColor; }}\n    pre {{ border: 1px solid currentColor; padding: 0.75rem; overflow-x: auto; }}\n    blockquote {{ border-left: 3px solid currentColor; margin-left: 0; padding-left: 1rem; }}\n    table {{ border-collapse: collapse; margin: 1rem 0; }}\n    th, td {{ border: 1px solid currentColor; padding: 0.35rem 0.6rem; }}\n  </style>\n</head>\n<body>\n<main>\n{}\n</main>\n</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n{}  <link rel=\"alternate\" type=\"application/atom+xml\" title=\"Atom Feed\" href=\"/atom.xml\">\n  <link rel=\"alternate\" type=\"application/rss+xml\" title=\"RSS Feed\" href=\"/rss.xml\">\n  <link rel=\"alternate\" type=\"application/feed+json\" title=\"JSON Feed\" href=\"/feed.json\">\n  <title>{}</title>\n{}  <style>\n{}body{{max-width:72ch;margin:2rem auto;padding:0 1rem;font-family:system-ui,sans-serif;line-height:1.55}}\n{}a{{color:inherit}}hr{{color:inherit;border:none;border-top:1px solid currentColor}}pre{{border:1px solid currentColor;padding:0.75rem;overflow-x:auto}}blockquote{{border-left:3px solid currentColor;margin-left:0;padding-left:1rem}}table{{border-collapse:collapse;margin:1rem 0}}th,td{{border:1px solid currentColor;padding:0.35rem 0.6rem}}\n  </style>\n</head>\n<body>\n<main>\n{}\n</main>\n</body>\n</html>\n",
+        preload_link,
         escape_html(&title),
         meta_tags,
         inline_css_block,
@@ -537,17 +563,18 @@ mod tests {
         let doc = eval_document_str(src, Env::new()).unwrap();
         let html = render_document(&doc, &cfg);
         assert!(html.contains(
-            r#"font-family: "Monaspace Xenon", "Noto Sans", ui-monospace, monospace;"#
+            r#"font-family:"Monaspace Xenon", "Noto Sans", ui-monospace, monospace;"#
         ));
-        assert!(html.contains("background-color: #000000;"));
-        assert!(html.contains("color: #ebdbb2;"));
-        assert!(html.contains("font-size: 1.1rem;"));
+        assert!(html.contains("background-color:#000000;"));
+        assert!(html.contains("color:#ebdbb2;"));
+        assert!(html.contains("font-size:1.1rem;"));
         assert!(!html.contains("&quot;Monaspace Xenon&quot;"));
         assert!(!html.contains(r#"<link rel="stylesheet" href="/fonts/fonts.css">"#));
 
         let css = "@font-face {\n  font-family: \"Monaspace Xenon\";\n}";
-        let inlined = render_document_with_css(&doc, &cfg, Some(css));
-        assert!(inlined.contains("    @font-face {\n      font-family: \"Monaspace Xenon\";\n    }\n"));
+        let inlined = render_document_with_assets(&doc, &cfg, Some(css), Some("/fonts/monaspace-xenon-ascii.woff2"));
+        assert!(inlined.contains("@font-face {\nfont-family: \"Monaspace Xenon\";\n}\n"));
+        assert!(inlined.contains(r#"<link rel="preload" as="font" type="font/woff2" href="/fonts/monaspace-xenon-ascii.woff2" crossorigin>"#));
         assert!(!inlined.contains(r#"<link rel="stylesheet" href="/fonts/fonts.css">"#));
 
         let unsafe_css = "</style><script>alert(1)</script>";
@@ -592,7 +619,7 @@ mod tests {
         };
         let doc = eval_document_str("(foreground (# a89984) (line))", Env::new()).unwrap();
         let html = render_document(&doc, &cfg);
-        assert!(html.contains("border-top: 1px solid currentColor;"));
+        assert!(html.contains("border-top:1px solid currentColor"));
         assert!(html.contains("<div style=\"color: #a89984\">\n<hr>\n</div>\n"));
         assert!(!html.contains("<span style=\"color: #a89984\"><hr>"));
     }
