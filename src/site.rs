@@ -486,6 +486,26 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         "application/feed+json; charset=utf-8",
         root_json,
     );
+    let mut sitemap_entries: Vec<(String, Option<String>)> = docs
+        .iter()
+        .map(|(stem, cached)| {
+            let lastmod = cached
+                .default
+                .metadata
+                .get("created-at")
+                .map(|v| v.as_str_lossy().trim().to_string())
+                .filter(|s| !s.is_empty());
+            (stem.clone(), lastmod)
+        })
+        .collect();
+    sitemap_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let root_sitemap = render::feed::render_sitemap(feed_host, &sitemap_entries);
+    insert_feed(
+        &mut static_files,
+        "/sitemap.xml".to_string(),
+        "application/xml; charset=utf-8",
+        root_sitemap,
+    );
     for (dir_key, mut items) in dir_feed_items {
         items.sort_by(|a, b| {
             b.sort_epoch

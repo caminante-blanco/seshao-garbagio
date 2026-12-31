@@ -29,10 +29,22 @@ pub fn major_version(version: Option<&str>) -> u64 {
         .unwrap_or(1)
 }
 
+fn canonical_stem_path(stem: &str) -> String {
+    if stem == "/index" {
+        "/".to_string()
+    } else if let Some(prefix) = stem.strip_suffix("/index") {
+        format!("{prefix}/")
+    } else if stem.starts_with('/') {
+        stem.to_string()
+    } else {
+        format!("/{stem}")
+    }
+}
+
 /// Deterministic RFC 4151 `tag:` feed entry ID using `:-id` (if set) + major `:-version`:
 /// - With `:-id`: `tag:<host>,<YYYY-MM-DD>:<id>:v<major>` (defaults to `:v1` when `:-version` is absent)
 /// - Without `:-id`, with `:-version`: `tag:<host>,<YYYY-MM-DD>:<stem>:v<major>`
-/// - Without either: `https://<host><stem>`
+/// - Without either: `https://<host><canonical_stem>`
 pub fn feed_entry_id(
     host: &str,
     stem: &str,
@@ -40,6 +52,7 @@ pub fn feed_entry_id(
     raw_id: Option<&str>,
     version: Option<&str>,
 ) -> String {
+    let clean_stem = canonical_stem_path(stem);
     let date_only = created_at.split('T').next().unwrap_or(created_at).trim();
     let date_tag = if is_valid_date_prefix(date_only) {
         date_only
@@ -54,10 +67,10 @@ pub fn feed_entry_id(
         let major = major_version(Some(ver));
         return format!(
             "tag:{host},{date_tag}:{}:v{major}",
-            encode_uri_path(stem)
+            encode_uri_path(&clean_stem)
         );
     }
-    format!("https://{host}{}", encode_uri_path(stem))
+    format!("https://{host}{}", encode_uri_path(&clean_stem))
 }
 
 /// Build a `FeedItem` from a `.seshao` document. Returns `None` if `:-created-at` is absent.
@@ -82,7 +95,8 @@ pub fn build_feed_item(
         .get("author")
         .map(|v| v.as_str_lossy().trim().to_string())
         .filter(|s| !s.is_empty());
-    let link = format!("https://{host}{}", encode_uri_path(stem));
+    let clean_stem = canonical_stem_path(stem);
+    let link = format!("https://{host}{}", encode_uri_path(&clean_stem));
     let id = feed_entry_id(host, stem, &created_at, raw_id.as_deref(), version.as_deref());
     let updated_rfc3339 = format_rfc3339(&created_at);
     let pub_date_rfc2822 = format_rfc2822(&created_at);
@@ -520,6 +534,29 @@ fn escape_xml(s: &str) -> String {
             _ => out.push(c),
         }
     }
+    out
+}
+
+/// Render an in-memory Sitemaps 0.9 XML document from `(stem, optional_lastmod)` pairs.
+pub fn render_sitemap(host: &str, entries: &[(String, Option<String>)]) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
+    );
+    for (stem, lastmod) in entries {
+        let clean_stem = canonical_stem_path(stem);
+        let loc = format!("https://{host}{}", encode_uri_path(&clean_stem));
+        out.push_str("  <url>\n");
+        out.push_str(&format!("    <loc>{}</loc>\n", escape_xml(&loc)));
+        if let Some(raw) = lastmod.as_deref() {
+            let date_only = raw.split('T').next().unwrap_or(raw).trim();
+            if is_valid_date_prefix(date_only) {
+                out.push_str(&format!("    <lastmod>{date_only}</lastmod>\n"));
+            }
+        }
+        out.push_str("  </url>\n");
+    }
+    out.push_str("</urlset>\n");
     out
 }
 
