@@ -93,7 +93,6 @@
     (cond
      ((null open) 0)
      ((eq (char-after open) ?\[) 0)
-     ((save-excursion (goto-char bol) (looking-at-p ")")) 0)
      (t seshao-indent-offset))))
 
 (defun seshao-ts-mode--ppss-indent-line-anchor (_node _parent bol)
@@ -113,7 +112,6 @@
      (no-node seshao-ts-mode--ppss-indent-line-anchor seshao-ts-mode--ppss-offset)
      ((parent-is "ERROR") seshao-ts-mode--ppss-indent-line-anchor seshao-ts-mode--ppss-offset)
      ((parent-is "source_file") column-0 0)
-     ((node-is ")") parent-bol 0)
      ((parent-is "form") parent-bol seshao-indent-offset)
      ((parent-is "group") parent-bol seshao-indent-offset)))
   "Tree-sitter indentation rules for `seshao-ts-mode' with `syntax-ppss' fallback.")
