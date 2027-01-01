@@ -295,11 +295,20 @@ impl<'a> HtmlCtx<'a> {
                     "<sup id=\"fnref-{n}\"><a href=\"#fn-{n}\">[{n}]</a></sup>"
                 ));
             }
-            Node::CustomLogic { id, .. } => {
-                self.close_p(out);
-                if let Some(snippet) = self.cfg.resolve_custom_logic("http", id) {
-                    out.push_str(snippet);
-                    out.push('\n');
+            Node::CustomLogic { id, attrs } => {
+                if is_inline_custom_logic(attrs) {
+                    if allow_para {
+                        self.open_p(out);
+                    }
+                    if let Some(snippet) = self.cfg.resolve_custom_logic("http", id) {
+                        out.push_str(snippet.trim());
+                    }
+                } else {
+                    self.close_p(out);
+                    if let Some(snippet) = self.cfg.resolve_custom_logic("http", id) {
+                        out.push_str(snippet);
+                        out.push('\n');
+                    }
                 }
             }
             Node::Unknown { children, .. } => {
@@ -308,6 +317,10 @@ impl<'a> HtmlCtx<'a> {
             }
         }
     }
+}
+
+fn is_inline_custom_logic(attrs: &std::collections::BTreeMap<String, crate::ast::Value>) -> bool {
+    attrs.get("inline").and_then(|v| v.as_bool()) == Some(true)
 }
 
 fn has_block_child(nodes: &[Node]) -> bool {
@@ -319,8 +332,8 @@ fn has_block_child(nodes: &[Node]) -> bool {
         | Node::LiteralBlock { .. }
         | Node::UnorderedList(_)
         | Node::OrderedList(_)
-        | Node::Table(_)
-        | Node::CustomLogic { .. } => true,
+        | Node::Table(_) => true,
+        Node::CustomLogic { attrs, .. } => !is_inline_custom_logic(attrs),
         Node::Group(ns)
         | Node::Foreground { children: ns, .. }
         | Node::Background { children: ns, .. }
@@ -632,5 +645,49 @@ mod tests {
         assert!(html.contains("border-top:1px solid currentColor"));
         assert!(html.contains("<div style=\"color: #a89984\">\n<hr>\n</div>\n"));
         assert!(!html.contains("<span style=\"color: #a89984\"><hr>"));
+    }
+
+    #[test]
+    fn custom_logic_honors_inline_attr() {
+        let mut custom_logic = crate::config::CustomLogicConfig::default();
+        custom_logic
+            .http
+            .insert("btn".to_string(), "<button>Play</button>".to_string());
+        let cfg = Config {
+            content_root: std::path::PathBuf::from("."),
+            http_socket: None,
+            https_socket: None,
+            gopher_socket: None,
+            finger_socket: None,
+            spartan_socket: None,
+            gemini_socket: None,
+            telnet_socket: None,
+            ssh_socket: None,
+            https_cert: None,
+            https_key: None,
+            gemini_cert: None,
+            gemini_key: None,
+            ssh_host_key: None,
+            acme_webroot: None,
+            site_title: "Test".to_string(),
+            site_author: None,
+            public_host: None,
+            seshao_prefix: "/s".to_string(),
+            max_connections: 100,
+            max_http_connections: 100,
+            max_other_connections: 100,
+            max_ssh_connections: 100,
+            custom_logic,
+        };
+        let inline_doc =
+            eval_document_str("(text [Listen ])\n(custom-logic :btn :-inline :true)", Env::new())
+                .unwrap();
+        let inline_html = render_document(&inline_doc, &cfg);
+        assert!(inline_html.contains("<p>Listen <button>Play</button></p>\n"));
+
+        let block_doc =
+            eval_document_str("(text [Above])\n(custom-logic :btn)", Env::new()).unwrap();
+        let block_html = render_document(&block_doc, &cfg);
+        assert!(block_html.contains("<p>Above</p>\n<button>Play</button>\n"));
     }
 }
