@@ -1,8 +1,8 @@
 use crate::ast::{Document, Node, TableRow};
 use crate::config::Config;
 use crate::render::{
-    fit_table_widths, has_uri_scheme, plain_text_of, rewrite_dir_seshao, rewrite_seshao_ref,
-    wrap_cell_lines, wrap_lines,
+    fit_table_widths, has_uri_scheme, is_inline_custom_logic, plain_text_of, rewrite_dir_seshao,
+    rewrite_seshao_ref, wrap_cell_lines, wrap_lines,
 };
 
 const MAX_WIDTH: usize = 70;
@@ -222,7 +222,14 @@ impl<'a> GopherCtx<'a> {
                 | Node::Quote(ns)
                 | Node::UnorderedList(ns)
                 | Node::OrderedList(ns) => self.collect_inline(ns, buf),
-                Node::Line | Node::Table(_) | Node::CustomLogic { .. } => {}
+                Node::CustomLogic { id, attrs } => {
+                    if is_inline_custom_logic(attrs)
+                        && let Some(text) = self.cfg.resolve_custom_logic("gopher", id)
+                    {
+                        buf.push_str(text.trim());
+                    }
+                }
+                Node::Line | Node::Table(_) => {}
             }
         }
     }
@@ -476,13 +483,19 @@ impl<'a> GopherCtx<'a> {
                 let s = self.render_inline_str(std::slice::from_ref(node));
                 self.cur_line.push_str(&s);
             }
-            Node::CustomLogic { id, .. } => {
-                self.flush_paragraph();
+            Node::CustomLogic { id, attrs } => {
                 if let Some(text) = self.cfg.resolve_custom_logic("gopher", id) {
-                    self.ensure_blank_line();
-                    for line in text.lines() {
-                        self.info_line(&format!("  | {line}"));
+                    if is_inline_custom_logic(attrs) {
+                        self.cur_line.push_str(text.trim());
+                    } else {
+                        self.flush_paragraph();
+                        self.ensure_blank_line();
+                        for line in text.lines() {
+                            self.info_line(&format!("  | {line}"));
+                        }
                     }
+                } else if !is_inline_custom_logic(attrs) {
+                    self.flush_paragraph();
                 }
             }
         }

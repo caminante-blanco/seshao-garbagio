@@ -1,6 +1,6 @@
 use crate::ast::{Document, Node};
 use crate::config::Config;
-use crate::render::{plain_text_of, rewrite_dir_seshao, rewrite_seshao_ref};
+use crate::render::{is_inline_custom_logic, plain_text_of, rewrite_dir_seshao, rewrite_seshao_ref};
 
 struct GeminiCtx<'a> {
     cfg: &'a Config,
@@ -159,13 +159,19 @@ impl<'a> GeminiCtx<'a> {
                 self.notes.push(plain_text_of(children));
                 self.cur_line.push_str(&format!("[^n{n}]"));
             }
-            Node::CustomLogic { id, .. } => {
-                self.flush_line();
+            Node::CustomLogic { id, attrs } => {
                 if let Some(text) = self.cfg.resolve_custom_logic(self.protocol, id) {
-                    self.out.push_str(text);
-                    if !text.ends_with('\n') {
-                        self.out.push('\n');
+                    if is_inline_custom_logic(attrs) {
+                        self.cur_line.push_str(text.trim());
+                    } else {
+                        self.flush_line();
+                        self.out.push_str(text);
+                        if !text.ends_with('\n') {
+                            self.out.push('\n');
+                        }
                     }
+                } else if !is_inline_custom_logic(attrs) {
+                    self.flush_line();
                 }
             }
         }

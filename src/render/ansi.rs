@@ -1,8 +1,8 @@
 use crate::ast::{Document, Node, TableRow};
 use crate::config::Config;
 use crate::render::{
-    fit_table_widths, has_uri_scheme, plain_text_of, rewrite_seshao_ref, wrap_cell_lines,
-    wrap_lines,
+    fit_table_widths, has_uri_scheme, is_inline_custom_logic, plain_text_of, rewrite_seshao_ref,
+    wrap_cell_lines, wrap_lines,
 };
 
 const MAX_WIDTH: usize = 70;
@@ -374,7 +374,18 @@ impl<'a> AnsiCtx<'a> {
                 | Node::Quote(ns)
                 | Node::UnorderedList(ns)
                 | Node::OrderedList(ns) => self.render_inline(ns, buf),
-                Node::Line | Node::Table(_) | Node::CustomLogic { .. } => {}
+                Node::CustomLogic { id, attrs } => {
+                    if is_inline_custom_logic(attrs)
+                        && let Some(text) = self
+                            .cfg
+                            .resolve_custom_logic("ansi", id)
+                            .or_else(|| self.cfg.resolve_custom_logic("text", id))
+                    {
+                        self.apply_sgr(buf);
+                        buf.push_str(text.trim());
+                    }
+                }
+                Node::Line | Node::Table(_) => {}
             }
         }
     }
@@ -634,18 +645,27 @@ impl<'a> AnsiCtx<'a> {
             Node::UnorderedList(items) => self.render_list(items, false),
             Node::OrderedList(items) => self.render_list(items, true),
             Node::Table(rows) => self.render_table(rows),
-            Node::CustomLogic { id, .. } => {
-                self.flush_paragraph();
+            Node::CustomLogic { id, attrs } => {
                 if let Some(text) = self
                     .cfg
                     .resolve_custom_logic("ansi", id)
                     .or_else(|| self.cfg.resolve_custom_logic("text", id))
                 {
-                    let base = self.base_code();
-                    self.ensure_blank_line();
-                    for line in text.lines() {
-                        self.push_line(&format!("  {base}│{base} {line}"));
+                    if is_inline_custom_logic(attrs) {
+                        let mut line = std::mem::take(&mut self.cur_line);
+                        self.apply_sgr(&mut line);
+                        line.push_str(text.trim());
+                        self.cur_line = line;
+                    } else {
+                        self.flush_paragraph();
+                        let base = self.base_code();
+                        self.ensure_blank_line();
+                        for line in text.lines() {
+                            self.push_line(&format!("  {base}│{base} {line}"));
+                        }
                     }
+                } else if !is_inline_custom_logic(attrs) {
+                    self.flush_paragraph();
                 }
             }
         }

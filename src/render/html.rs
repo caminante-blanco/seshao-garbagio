@@ -1,6 +1,6 @@
 use crate::ast::{Document, Node};
 use crate::config::Config;
-use crate::render::{rewrite_dir_seshao, rewrite_seshao_ref};
+use crate::render::{is_inline_custom_logic, rewrite_dir_seshao, rewrite_seshao_ref};
 
 struct HtmlCtx<'a> {
     cfg: &'a Config,
@@ -317,10 +317,6 @@ impl<'a> HtmlCtx<'a> {
             }
         }
     }
-}
-
-fn is_inline_custom_logic(attrs: &std::collections::BTreeMap<String, crate::ast::Value>) -> bool {
-    attrs.get("inline").and_then(|v| v.as_bool()) == Some(true)
 }
 
 fn has_block_child(nodes: &[Node]) -> bool {

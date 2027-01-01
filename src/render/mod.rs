@@ -6,9 +6,15 @@ pub mod gopher;
 pub mod html;
 pub mod spartan;
 
-use crate::ast::Node;
+use crate::ast::{Node, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+
+/// Return true when `(custom-logic ... :-inline :true)` opts into inline placement.
+pub fn is_inline_custom_logic(attrs: &BTreeMap<String, Value>) -> bool {
+    attrs.get("inline").and_then(|v| v.as_bool()) == Some(true)
+}
 
 /// Return true if `uri` begins with an RFC 3986 URI scheme (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`),
 /// e.g. `https://`, `mailto:`, `xmpp:`, `tel:`, `gemini://`.

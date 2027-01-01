@@ -19,3 +19,7 @@ mr-jelly-lord = "../seshao-site/custom/mr-jelly-lord.html"
 
 [custom_logic.text]
 spotify-now-playing = "[now playing: stub - configure in config.toml]"
+mr-jelly-lord = "🎼"
+
+[custom_logic.finger]
+mr-jelly-lord = "[music]"
