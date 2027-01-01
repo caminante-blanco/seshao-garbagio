@@ -1,4 +1,4 @@
-use crate::ast::Document;
+use crate::ast::{Document, Node};
 use crate::config::Config;
 use crate::eval::{eval_document_with, load_upstream_env};
 use crate::parser::parse_document;
@@ -577,6 +577,24 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         .as_deref()
         .and_then(extract_first_woff2_href);
 
+    // Propagate each wrapper's active `:-with` name onto outgoing `:-seshao` links that omit
+    // an explicit `:-with`, provided the target document actually defines that wrapper.
+    // Because this rewrites the AST inside the immutable `Site` snapshot before rendering,
+    // HTTP, HTTPS, Gopher, Gemini, Spartan, Finger, Telnet, and SSH all stay consistent with
+    // zero cookies, sessions, or JS.
+    let wrapper_targets: HashMap<String, HashSet<String>> = docs
+        .iter()
+        .map(|(stem, c)| (stem.clone(), c.wrappers.keys().cloned().collect()))
+        .collect();
+    for cached in docs.values_mut() {
+        for (wname, wdoc) in cached.wrappers.iter_mut() {
+            let rewritten = inherit_with_in_doc(wdoc, wname, |uri| {
+                target_has_wrapper(&wrapper_targets, &cfg.seshao_prefix, uri, wname)
+            });
+            *wdoc = Arc::new(rewritten);
+        }
+    }
+
     // Pre-render HTML (+ gzip + ETag), Gemini, Spartan, and Finger bodies for every document
     // and `:-with` wrapper inside the immutable `Site` snapshot so requests serve straight from RAM.
     for (route_key, cached) in docs.iter_mut() {
@@ -751,6 +769,120 @@ pub fn build_site(cfg: &Config, finger_base_url: &str) -> Result<Site, String> {
         preload_font_href,
         fingerprint,
     })
+}
+
+fn target_has_wrapper(
+    wrapper_targets: &HashMap<String, HashSet<String>>,
+    seshao_prefix: &str,
+    uri: &str,
+    wrapper: &str,
+) -> bool {
+    if uri.starts_with('#') || render::has_uri_scheme(uri) {
+        return false;
+    }
+    let clean = uri
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("");
+    let pfx = seshao_prefix.trim_end_matches('/');
+    let rel = if !pfx.is_empty() && clean.starts_with(&format!("{pfx}/")) {
+        &clean[pfx.len()..]
+    } else if !pfx.is_empty() && clean == pfx {
+        "/"
+    } else {
+        clean
+    };
+    if rel.ends_with(".seshao") {
+        return false;
+    }
+    let stem = rel
+        .strip_suffix(".html")
+        .or_else(|| rel.strip_suffix(".txt"))
+        .or_else(|| rel.strip_suffix(".gmi"))
+        .or_else(|| rel.strip_suffix(".gopher"))
+        .unwrap_or(rel);
+    let trimmed = stem.trim_end_matches('/');
+    let key = if trimmed.is_empty() || trimmed == "/" {
+        "/index".to_string()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    if let Some(ws) = wrapper_targets.get(&key) {
+        return ws.contains(wrapper);
+    }
+    let index_key = format!("{key}/index");
+    wrapper_targets
+        .get(&index_key)
+        .is_some_and(|ws| ws.contains(wrapper))
+}
+
+fn inherit_with_in_doc(
+    doc: &Document,
+    active_with: &str,
+    can_inherit: impl Fn(&str) -> bool,
+) -> Document {
+    let mut out = doc.clone();
+    inherit_with_in_nodes(&mut out.body, active_with, &can_inherit);
+    out
+}
+
+fn inherit_with_in_nodes(
+    nodes: &mut [Node],
+    active_with: &str,
+    can_inherit: &impl Fn(&str) -> bool,
+) {
+    for node in nodes {
+        match node {
+            Node::Ref {
+                uri,
+                is_seshao: true,
+                with,
+                children,
+                ..
+            } => {
+                if with.is_none() && can_inherit(uri) {
+                    *with = Some(active_with.to_string());
+                }
+                inherit_with_in_nodes(children, active_with, can_inherit);
+            }
+            Node::Ref { children, .. }
+            | Node::Group(children)
+            | Node::Section { children, .. }
+            | Node::Heading { children, .. }
+            | Node::Quote(children)
+            | Node::Italic(children)
+            | Node::Bold(children)
+            | Node::Strikethrough(children)
+            | Node::Literal(children)
+            | Node::Foreground { children, .. }
+            | Node::Background { children, .. }
+            | Node::Font { children, .. }
+            | Node::FontSize { children, .. }
+            | Node::UnorderedList(children)
+            | Node::OrderedList(children)
+            | Node::Note(children)
+            | Node::Unknown { children, .. } => {
+                inherit_with_in_nodes(children, active_with, can_inherit);
+            }
+            Node::Table(rows) => {
+                for row in rows {
+                    for cell in &mut row.cells {
+                        inherit_with_in_nodes(cell, active_with, can_inherit);
+                    }
+                }
+            }
+            Node::Text(_)
+            | Node::Line
+            | Node::LiteralBlock { .. }
+            | Node::Image { .. }
+            | Node::CustomLogic { .. } => {}
+        }
+    }
 }
 
 fn extract_first_woff2_href(css: &str) -> Option<String> {
@@ -1158,6 +1290,95 @@ mod tests {
             Some("/fonts/ascii.woff2")
         );
         assert_eq!(extract_first_woff2_href("@font-face { src: url(\"https://evil/x.woff2\"); }"), None);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn with_wrapper_inherits_on_seshao_refs_when_target_defines_it() {
+        let tmp = std::env::temp_dir().join(format!("seshao_with_inherit_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("sub")).unwrap();
+        fs::write(
+            tmp.join(".seshao"),
+            "(def :light-mode (:x) ((* :background (# ffffff))) (x))\n(def :dark-mode (:x) ((* :background (# 000000))) (x))\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("sub/.seshao"),
+            "(def :sub-only (:x) ((* :background (# 123456))) (x))\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("index.seshao"),
+            "(ref :-seshao [/child] [Child])\n(ref :-seshao [/sub/page] [Sub])\n(ref :-seshao [/index] :-with :dark-mode [Dark])\n(ref :-seshao [/child.seshao] [Raw])\n(ref :-uri [https://example.com/] [Ext])\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("child.seshao"), "(text [Child body])\n").unwrap();
+        fs::write(
+            tmp.join("sub/page.seshao"),
+            "(ref :-seshao [/index] [Home])\n",
+        )
+        .unwrap();
+
+        let cfg = Config {
+            content_root: tmp.canonicalize().unwrap(),
+            http_socket: None,
+            https_socket: None,
+            gopher_socket: None,
+            finger_socket: None,
+            spartan_socket: None,
+            gemini_socket: None,
+            telnet_socket: None,
+            ssh_socket: None,
+            https_cert: None,
+            https_key: None,
+            gemini_cert: None,
+            gemini_key: None,
+            ssh_host_key: None,
+            acme_webroot: None,
+            site_title: "Test".to_string(),
+            site_author: None,
+            public_host: None,
+            seshao_prefix: "/s".to_string(),
+            max_connections: 100,
+            max_http_connections: 100,
+            max_other_connections: 100,
+            max_ssh_connections: 100,
+            custom_logic: CustomLogicConfig::default(),
+        };
+
+        let site = build_site(&cfg, "finger://walkercwhite.com").unwrap();
+        let idx = site.get_doc_by_stem("/").unwrap();
+
+        // Default page keeps bare links.
+        let def_body = idx.get_html(None).unwrap();
+        let def_html = std::str::from_utf8(&def_body.bytes).unwrap();
+        assert!(def_html.contains(r#"href="/s/child""#));
+        assert!(def_html.contains(r#"href="/s/sub/page""#));
+
+        // Light mode propagates to `/child` and `/sub/page`, preserves explicit `dark-mode`,
+        // and leaves raw `.seshao` and external URIs untouched.
+        let light_body = idx.get_html(Some("light-mode")).unwrap();
+        let light_html = std::str::from_utf8(&light_body.bytes).unwrap();
+        assert!(light_html.contains(r#"href="/s/child?with=light-mode""#));
+        assert!(light_html.contains(r#"href="/s/sub/page?with=light-mode""#));
+        assert!(light_html.contains(r#"href="/s/index?with=dark-mode""#));
+        assert!(light_html.contains(r#"href="/s/child.seshao""#));
+        assert!(!light_html.contains("child.seshao?with="));
+        assert!(light_html.contains(r#"href="https://example.com/""#));
+
+        // Finger pre-rendered light-mode variant also inherits `?with=light-mode`.
+        let light_finger_buf = idx.get_finger(Some("light-mode")).unwrap();
+        let light_finger = std::str::from_utf8(&light_finger_buf).unwrap();
+        assert!(light_finger.contains("finger://walkercwhite.com/s/child?with=light-mode"));
+
+        // Subdir-only wrapper does NOT leak onto upward link to `/index` (which lacks `:sub-only`).
+        let sub_page = site.get_doc_by_stem("/sub/page").unwrap();
+        let sub_only_body = sub_page.get_html(Some("sub-only")).unwrap();
+        let sub_only_html = std::str::from_utf8(&sub_only_body.bytes).unwrap();
+        assert!(sub_only_html.contains(r#"href="/s/index""#));
+        assert!(!sub_only_html.contains("?with=sub-only"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
