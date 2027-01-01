@@ -186,6 +186,11 @@ pub fn mime_type_for(path: &Path) -> &'static str {
         "woff" => "font/woff",
         "ttf" => "font/ttf",
         "otf" => "font/otf",
+        "mp3" => "audio/mpeg",
+        "ogg" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
         "pdf" => "application/pdf",
         _ => "application/octet-stream",
     }

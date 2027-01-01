@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-/// Files up to 2 MiB are cached in RAM; larger files store a pre-validated path for streaming.
-pub const MAX_IN_MEMORY_STATIC_BYTES: usize = 2 * 1024 * 1024;
+/// Files up to 16 MiB are cached in RAM; larger files store a pre-validated path for streaming.
+pub const MAX_IN_MEMORY_STATIC_BYTES: usize = 16 * 1024 * 1024;
 pub const MIN_GZIP_BYTES: usize = 256;
 pub const MAX_PREBAKED_WIRE_BYTES: usize = 64 * 1024;
 pub const HTTP_KEEP_ALIVE_TIMEOUT_SECS: u64 = 15;
@@ -25,6 +25,7 @@ pub fn cache_control_for(content_type: &str) -> &'static str {
     } else if content_type.starts_with("text/css")
         || content_type.starts_with("text/javascript")
         || content_type.starts_with("image/")
+        || content_type.starts_with("audio/")
     {
         "Cache-Control: public, max-age=86400\r\n"
     } else if content_type.starts_with("application/atom+xml")

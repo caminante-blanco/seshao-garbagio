@@ -15,6 +15,7 @@ site_title = "SESHAO Garbagio"
 spotify-now-playing = "../seshao-site/custom/now-playing.html"
 theme-dark = "../seshao-site/custom/theme-dark.html"
 theme-light = "../seshao-site/custom/theme-light.html"
+mr-jelly-lord = "../seshao-site/custom/mr-jelly-lord.html"
 
 [custom_logic.text]
 spotify-now-playing = "[now playing: stub - configure in config.toml]"
