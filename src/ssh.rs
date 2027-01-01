@@ -72,7 +72,7 @@ impl SeshaoSshHandler {
         let mut frame = format!("{osc}\x1b[0m\x1b[2J\x1b[H");
         frame.push_str(&out);
         if let Some(msg) = status_msg {
-            frame.push_str(&format!("\r\n\x1b[33m{msg}\x1b[0m\r\n"));
+            frame.push_str(&format!("\r\n{fg}\x1b[1m{msg}\x1b[0m{fg}\r\n"));
         }
         frame.push_str(&format!(
             "\r\n{fg}[{}]  1-{max_n}: link  |  b: back  |  r: reload  |  /path: go  |  q: quit\x1b[0m{fg}\r\n> ",

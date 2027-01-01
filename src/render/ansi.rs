@@ -193,7 +193,7 @@ impl<'a> AnsiCtx<'a> {
         let inline = std::mem::take(&mut self.inline_flush_refs);
         if !inline.is_empty() {
             let base = self.base_code();
-            for (n, uri, label, is_internal) in inline {
+            for (n, uri, _label, is_internal) in inline {
                 let display_uri = if is_internal {
                     format!("{}{}", self.base_url.trim_end_matches('/'), uri)
                 } else {
@@ -202,7 +202,7 @@ impl<'a> AnsiCtx<'a> {
                 let pfx = format!("  {base}[{n}]{base} ");
                 let cont = " ".repeat(visible_len(&pfx));
                 for (li, line) in wrap_lines(
-                    &format!("{label}: {display_uri}"),
+                    &display_uri,
                     MAX_WIDTH.saturating_sub(visible_len(&pfx)).max(20),
                 )
                 .iter()
@@ -919,6 +919,7 @@ mod tests {
         };
         let page = render_page(&doc, &cfg, "ssh://127.0.0.1:2222");
         assert!(page.rendered.contains("ssh://127.0.0.1:2222/s/index"));
+        assert!(!page.rendered.contains("Go: ssh://"));
         assert!(!page.rendered.contains("References"));
         assert_eq!(page.links.len(), 1);
         // Box border uses page foreground truecolor SGR (#fabd2f = 250;189;47).
